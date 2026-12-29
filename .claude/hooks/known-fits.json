@@ -1,0 +1,14 @@
+{
+  "_comment": [
+    "Every place product code fits something on data. The leakage hook compares",
+    "the repo against this list after an edit and speaks up when a new one",
+    "appears. Adding an entry is a deliberate act: write why the fit is safe.",
+    "Keys are path::enclosing-functions::method, not line numbers, so ordinary",
+    "edits above a fit do not disturb them."
+  ],
+  "allowed": {
+    "agents/model_trainer.py::_train_single_model>_train::fit": "The one legitimate estimator fit. It fits Pipeline([(prep, clone(preprocessor)), (model, estimator)]) on the training split, which is the shape ADR 0002 requires: the preprocessor is re-fit inside each CV fold.",
+    "agents/model_trainer.py::run_model_trainer::fit_transform": "LabelEncoder on the target column. Learns a class vocabulary, not a statistic, so running it over the whole column leaks nothing.",
+    "core/rag/retriever.py::_build::fit_transform": "TF-IDF over knowledge/*.md. The corpus is documentation checked into the repo, not the user's dataset."
+  }
+}

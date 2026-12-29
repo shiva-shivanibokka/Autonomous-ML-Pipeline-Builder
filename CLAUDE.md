@@ -42,6 +42,22 @@ overstating.
    dataset picks its winner on the test set. `selection_basis()` reports which
    happened — read it before quoting a winner.
 
+## The hook that watches the rule
+
+`.claude/hooks/new-fits-need-a-reason.py` runs after every edit and compares
+the fits in `agents/`, `core/`, `pipeline/`, `api/` and `sandbox/` against
+`.claude/hooks/known-fits.json`, which lists the three legitimate ones with a
+sentence each on why they are safe. A fit that is not on that list gets
+reported to me.
+
+It does not decide whether a fit is wrong — a fit leaks only if it sees rows it
+should not, and that depends where the split is. It makes me look.
+
+If you add a fit, add the key with a reason. If you cannot write the reason,
+that is the answer. If the baseline file goes missing the hook says so loudly
+rather than passing silently, because a safety net that looks installed and
+is not is worse than none.
+
 ## Single sources of truth
 
 | Thing | Lives in |
