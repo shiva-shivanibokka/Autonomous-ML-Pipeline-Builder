@@ -272,6 +272,11 @@ def _ask_for_a_leakage_fix(code: str, violations: list[str], llm: Any) -> str:
     return extract_code(extract_content(response))
 
 
+#: The bundle ships ONE requirements.txt covering both pipeline.py (training)
+#: and fastapi_endpoint.py (serving), and the generated Dockerfile installs
+#: only this file before running the endpoint. The serving half was missing,
+#: so `docker build` succeeded and the container died on import. Every library
+#: FASTAPI_PROMPT mandates (deployment_agent.py:34-42) must appear here.
 REQUIREMENTS_TEMPLATE = """pandas>=2.0.0
 numpy>=1.26.0
 scikit-learn>=1.4.0
@@ -280,6 +285,10 @@ xgboost>=2.0.0
 shap>=0.44.0
 matplotlib>=3.8.0
 joblib>=1.3.0
+fastapi>=0.110.0
+uvicorn>=0.30.0
+pydantic>=2.6.0
+prometheus-client>=0.20.0
 """
 
 

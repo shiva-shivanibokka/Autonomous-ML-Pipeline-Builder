@@ -75,7 +75,7 @@ reads an API key directly and arguably should not.
 ## Commands
 
 ```
-pytest -q                          # 105 tests: 104 pass, 1 skips without the E2B extra
+pytest -q                          # 108 tests: 107 pass, 1 skips without the E2B extra
 ruff check .                       # lint
 uvicorn api.main:app --reload --port 8000
 docker compose up --build          # whole stack: mlflow, api, web

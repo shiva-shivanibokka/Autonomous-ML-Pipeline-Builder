@@ -380,6 +380,36 @@ async def _train_single_model(
         )
 
 
+def _identifier_columns(X: pd.DataFrame) -> list[str]:
+    """
+    Columns that identify a row rather than describe it.
+
+    Deliberately narrow: non-numeric AND every value distinct. Such a column
+    cannot generalise -- one-hot encoding it produces one indicator per
+    training row and nothing that transfers to an unseen row.
+
+    A numeric all-distinct column is NOT included. A continuous measurement is
+    usually all-distinct too (TotalCharges in the demo dataset very nearly is),
+    and dropping it would throw away a real feature. A false positive here is
+    worse than a false negative, because it silently removes signal.
+
+    feature_engineer.py:42 already instructs the model to drop obvious ID
+    columns. The recorded demo shows it does not always comply: customerID
+    reached model.pkl's feature_names_in_ and was one-hot encoded, although
+    run.json's own business problem says "customerID is an identifier, not a
+    feature". The prompt asks; this decides.
+    """
+    n = len(X)
+    if n < 2:
+        return []
+    return [
+        str(c)
+        for c in X.columns
+        if not pd.api.types.is_numeric_dtype(X[c])
+        and X[c].nunique(dropna=False) == n
+    ]
+
+
 def run_model_trainer(state: AgentState) -> dict:
     """
     LangGraph node: train all models in parallel with asyncio.gather().
@@ -422,6 +452,18 @@ def run_model_trainer(state: AgentState) -> dict:
 
         X = df.drop(columns=[target_col])
         y = df[target_col]
+
+        # Before the schema is captured, so the served request model does not
+        # ask a caller for an identifier either.
+        identifiers = _identifier_columns(X)
+        if identifiers:
+            X = X.drop(columns=identifiers)
+            logs.append(
+                f"[{datetime.now().isoformat()}] Model Trainer: dropped "
+                f"{len(identifiers)} identifier column(s) -- every value "
+                f"distinct and non-numeric, so nothing to learn: "
+                f"{', '.join(identifiers)}"
+            )
 
         # Capture the RAW input schema (before any preprocessing) so the served
         # model knows exactly what columns/types to expect at inference time.

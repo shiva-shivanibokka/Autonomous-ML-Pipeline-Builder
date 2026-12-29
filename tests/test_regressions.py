@@ -811,3 +811,96 @@ def test_a_correction_that_is_only_a_fragment_is_rejected(tmp_path, monkeypatch)
     assert "WARNING" in "\n".join(out["logs"]), (
         "the original still leaks, so the run must say so rather than report clean"
     )
+
+
+def test_the_bundle_can_install_what_the_endpoint_imports():
+    """
+    The bundle ships one requirements.txt covering both pipeline.py and
+    fastapi_endpoint.py, and the generated Dockerfile installs only that file
+    before running the endpoint. It listed the eight training packages and none
+    of the serving ones, so `docker build` succeeded and the container died on
+    `import fastapi`.
+
+    Keyed to the prompt, which is the source of truth for what the endpoint
+    will import -- not to a hand-written list that can drift from it.
+    """
+    import re
+
+    from agents.code_generator import REQUIREMENTS_TEMPLATE
+    from agents.deployment_agent import FASTAPI_PROMPT
+
+    mandated = re.search(r"Imports: ([^\n]+)", FASTAPI_PROMPT)
+    assert mandated, "the prompt no longer states which libraries it mandates"
+    libs = {lib.strip() for lib in mandated.group(1).split(",") if lib.strip()}
+    libs.add("prometheus_client")  # item 7 of the same prompt
+
+    pinned = {
+        line.split(">=")[0].split("==")[0].strip().replace("-", "_").lower()
+        for line in REQUIREMENTS_TEMPLATE.splitlines()
+        if line.strip()
+    }
+    missing = {lib for lib in libs if lib.replace("-", "_").lower() not in pinned}
+    assert not missing, (
+        f"the endpoint will import {sorted(missing)} and requirements.txt does "
+        f"not install them, so the container cannot start"
+    )
+
+
+def test_the_demo_endpoints_imports_are_all_installable():
+    """
+    The same check against a real generated artifact rather than the prompt:
+    whatever the model actually emitted must be installable.
+    """
+    import ast
+    import pathlib
+    import sys
+
+    from agents.code_generator import REQUIREMENTS_TEMPLATE
+
+    endpoint = pathlib.Path("web/public/demo/artifacts/fastapi_endpoint.py")
+    if not endpoint.exists():
+        pytest.skip("the recorded demo bundle is not present")
+
+    tree = ast.parse(endpoint.read_text(encoding="utf-8"))
+    roots = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            roots.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            roots.add(node.module.split(".")[0])
+
+    third_party = {r for r in roots if r not in sys.stdlib_module_names}
+    pinned = {
+        line.split(">=")[0].split("==")[0].strip().replace("-", "_").lower()
+        for line in REQUIREMENTS_TEMPLATE.splitlines()
+        if line.strip()
+    }
+    missing = {r for r in third_party if r.replace("-", "_").lower() not in pinned}
+    assert not missing, f"the recorded endpoint imports uninstallable {sorted(missing)}"
+
+
+def test_an_identifier_column_does_not_become_a_feature():
+    """
+    customerID reached the shipped model.pkl's feature_names_in_ and was
+    one-hot encoded, although the demo's own business problem says it is an
+    identifier and feature_engineer.py:42 instructs the model to drop such
+    columns. The prompt asked and was ignored.
+    """
+    import pandas as pd
+
+    from agents.model_trainer import _identifier_columns
+
+    df = pd.DataFrame(
+        {
+            "customerID": [f"ID-{i}" for i in range(20)],  # all distinct, object
+            "plan": ["a", "b"] * 10,  # repeats: a real categorical
+            "charges": [float(i) * 1.5 for i in range(20)],  # all distinct, numeric
+        }
+    )
+    dropped = _identifier_columns(df)
+    assert "customerID" in dropped, "a per-row-unique string column is not a feature"
+    assert "plan" not in dropped, "a repeating categorical was dropped"
+    assert "charges" not in dropped, (
+        "an all-distinct NUMERIC column is a continuous measurement, not an "
+        "identifier -- dropping it would silently remove signal"
+    )
