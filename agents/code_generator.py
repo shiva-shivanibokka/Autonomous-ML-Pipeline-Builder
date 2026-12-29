@@ -83,12 +83,24 @@ _FITTING_METHODS = frozenset(
     {"fit", "fit_transform", "fit_predict", "fit_resample", "partial_fit"}
 )
 
-#: Functions a fit may legitimately happen inside. `train` is the contract the
-#: prompt mandates. `fit` and `fit_transform` are there because a script may
-#: define its own sklearn-style transformer, and a transformer fitting inside
-#: its own `fit()` is correct — the Pipeline calls it per fold. Without this
-#: the gate would reject the very pattern it is trying to encourage.
-_MAY_FIT_INSIDE = frozenset({"train", "fit", "fit_transform"})
+#: Module-level sklearn functions that compute a statistic across rows without
+#: anything called `fit` appearing at all. They read as stateless one-liners,
+#: which is exactly why a model writes them: `scale(df[c])` standardises using
+#: the mean and standard deviation of every row it is given.
+_FITTING_FUNCTIONS = frozenset(
+    {
+        "scale",
+        "minmax_scale",
+        "maxabs_scale",
+        "robust_scale",
+        "normalize",
+        "quantile_transform",
+        "power_transform",
+    }
+)
+
+#: Target relabellers, exempt: they learn a class vocabulary, not a statistic.
+_LABEL_ENCODERS = frozenset({"LabelEncoder", "LabelBinarizer"})
 
 
 def leakage_violations(code: str) -> list[str]:
@@ -125,24 +137,76 @@ def leakage_violations(code: str) -> list[str]:
 
     found: list[tuple[int, str, str]] = []
 
-    def visit(node: ast.AST, scope: tuple[str, ...]) -> None:
+    def _called_name(call: ast.Call) -> str | None:
+        """The fitting name this call uses, or None. Methods and bare names."""
+        if isinstance(call.func, ast.Attribute):
+            if call.func.attr in _FITTING_METHODS:
+                return call.func.attr
+            if call.func.attr in _FITTING_FUNCTIONS:  # skp.quantile_transform(df)
+                return call.func.attr
+        elif isinstance(call.func, ast.Name) and call.func.id in _FITTING_FUNCTIONS:
+            return call.func.id  # from sklearn.preprocessing import scale
+        return None
+
+    def _is_label_encoding(call: ast.Call) -> bool:
+        """`LabelEncoder().fit_transform(y)` -- relabelling the target.
+
+        Exempt because it learns a class vocabulary and no statistic: the
+        trainer does the same thing on the full column (model_trainer.py:434).
+        Only the directly-constructed form is recognised; `le = LabelEncoder()`
+        followed by `le.fit_transform(y)` is indistinguishable from any other
+        receiver and is still flagged.
+        """
+        func = call.func
+        return (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Call)
+            and isinstance(func.value.func, ast.Name)
+            and func.value.func.id in _LABEL_ENCODERS
+        )
+
+    def _may_fit_here(scope: tuple[tuple[str, str], ...]) -> bool:
+        """Whether a fit is legitimate in this scope.
+
+        Inside `train()` -- the mandated contract. Or inside a `fit` /
+        `fit_transform` METHOD OF A CLASS, which is a transformer fitting
+        itself; the Pipeline calls that per fold. The class requirement is the
+        point: an earlier version matched on the name alone, so a module-level
+        function called `fit_transform` whitelisted its whole body and anything
+        it called.
+        """
+        if any(kind == "func" and name == "train" for kind, name in scope):
+            return True
+        for i, (kind, name) in enumerate(scope):
+            if kind == "func" and name in ("fit", "fit_transform"):
+                if any(k == "class" for k, _ in scope[:i]):
+                    return True
+        return False
+
+    def visit(node: ast.AST, scope: tuple[tuple[str, str], ...]) -> None:
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                visit(child, scope + (child.name,))
+                visit(child, scope + (("func", child.name),))
                 continue
-            if (
-                isinstance(child, ast.Call)
-                and isinstance(child.func, ast.Attribute)
-                and child.func.attr in _FITTING_METHODS
-                and not (_MAY_FIT_INSIDE & set(scope))
-            ):
-                where = " > ".join(scope) if scope else "module level"
-                found.append((child.lineno, child.func.attr, where))
+            if isinstance(child, ast.ClassDef):
+                visit(child, scope + (("class", child.name),))
+                continue
+            if isinstance(child, ast.Call):
+                name = _called_name(child)
+                if (
+                    name
+                    and not _may_fit_here(scope)
+                    and not _is_label_encoding(child)
+                ):
+                    where = (
+                        " > ".join(n for _, n in scope) if scope else "module level"
+                    )
+                    found.append((child.lineno, name, where))
             visit(child, scope)
 
     visit(tree, ())
     return [
-        f"line {line}: .{method}() in {where} - fits outside train()"
+        f"line {line}: {method}() in {where} - fits outside train()"
         for line, method, where in sorted(found)
     ]
 
@@ -154,6 +218,31 @@ def _parses(code: str) -> bool:
     except SyntaxError:
         return False
     return True
+
+
+#: Functions the contract requires, used to tell a corrected script from a
+#: fragment of one.
+_REQUIRED_DEFS = ("def train", "def main")
+
+
+def _is_a_whole_script(corrected: str, original: str) -> bool:
+    """
+    Whether a correction is a whole pipeline rather than a fragment of one.
+
+    Asked because "return ONLY the corrected code" very often gets back only
+    the function that changed. Without this check, a two-line
+    `def train(X, y): return 1` parses, reports zero violations, beats a
+    two-violation original on count, replaces the entire script, and the run
+    log then says "no fit outside train()". Demonstrated by driving the node,
+    not reasoned about.
+
+    Half the original's length is a deliberately loose floor: a genuine fix
+    moves a transform into the Pipeline and changes the length very little,
+    while a fragment is usually a small fraction of it.
+    """
+    if not all(d in corrected for d in _REQUIRED_DEFS):
+        return False
+    return len(corrected) >= 0.5 * len(original)
 
 
 LEAKAGE_CORRECTION_PROMPT = (
@@ -282,7 +371,11 @@ def run_code_generator(state: AgentState) -> dict:
                 # ONE violation, so without it a correction that does not even
                 # parse scores 1 against an original's 2, counts as an
                 # improvement, and gets shipped. Caught by running it.
-                if corrected.strip() and _parses(corrected):
+                if (
+                    corrected.strip()
+                    and _parses(corrected)
+                    and _is_a_whole_script(corrected, pipeline_code)
+                ):
                     still = leakage_violations(corrected)
                     # Keep it only if it is actually an improvement. A "fix"
                     # that moves the fit somewhere else is not.

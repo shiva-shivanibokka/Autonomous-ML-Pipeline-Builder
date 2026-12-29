@@ -678,3 +678,136 @@ def test_a_correction_that_does_not_parse_is_rejected(tmp_path, monkeypatch):
     )
     import ast as _ast
     _ast.parse(shipped)  # whatever shipped must at least be Python
+
+
+def test_the_gate_catches_statistics_that_never_say_fit():
+    """
+    sklearn's module-level helpers compute column statistics across every row
+    they are handed and contain no `fit` anywhere. They read as stateless
+    one-liners, which is why a model writes them, and the first version of the
+    gate — which only looked at `.fit*` attribute calls — returned clean for
+    all of them.
+    """
+    from agents.code_generator import leakage_violations
+
+    bare = (
+        "from sklearn.preprocessing import scale\n"
+        "def preprocess(df):\n"
+        "    df['a'] = scale(df['a'])\n"
+        "    return df\n"
+    )
+    attr = (
+        "import sklearn.preprocessing as skp\n"
+        "def preprocess(df):\n"
+        "    return skp.quantile_transform(df)\n"
+    )
+    assert leakage_violations(bare), "a bare-name fitting function slipped through"
+    assert leakage_violations(attr), "a module-qualified one slipped through"
+
+
+def test_only_a_class_method_may_fit_itself():
+    """
+    The transformer exemption must be for a transformer, not for any function
+    that happens to be called `fit_transform`. The first version matched on the
+    name alone, so a module-level `def fit_transform(df)` whitelisted its own
+    body and everything it called — a one-line rename defeated the gate.
+    """
+    from agents.code_generator import leakage_violations
+
+    method = (
+        "from sklearn.preprocessing import StandardScaler\n"
+        "class T:\n"
+        "    def fit(self, X, y=None):\n"
+        "        self.s = StandardScaler()\n"
+        "        self.s.fit(X)\n"
+        "        return self\n"
+    )
+    bare_function = (
+        "from sklearn.preprocessing import StandardScaler\n"
+        "def fit_transform(df):\n"
+        "    return StandardScaler().fit_transform(df)\n"
+    )
+    assert leakage_violations(method) == [], "a real transformer was flagged"
+    assert leakage_violations(bare_function), "the name-only loophole is open"
+
+
+def test_relabelling_the_target_is_not_a_violation():
+    """
+    LabelEncoder().fit_transform(y) on the full target column learns a class
+    vocabulary, not a statistic — the trainer does exactly this at
+    model_trainer.py:434. Flagging it burns a corrective round-trip and prints
+    a leakage warning over a correct script, which is how a gate gets switched
+    off.
+    """
+    from agents.code_generator import leakage_violations
+
+    code = (
+        "from sklearn.preprocessing import LabelEncoder\n"
+        "def main():\n"
+        "    y = LabelEncoder().fit_transform(df['target'])\n"
+    )
+    assert leakage_violations(code) == []
+
+
+def test_a_correction_that_is_only_a_fragment_is_rejected(tmp_path, monkeypatch):
+    """
+    "Return ONLY the corrected code" very often gets back only the function
+    that changed. A two-line `def train(X, y): return 1` parses, has zero
+    violations, beats a two-violation original on count, and would replace the
+    whole script — after which the run log reports it clean.
+    """
+    import agents.code_generator as cg
+
+    original = (
+        "import pandas as pd\n"
+        "from sklearn.preprocessing import StandardScaler\n"
+        "def preprocess(df):\n"
+        "    df = StandardScaler().fit_transform(df)\n"
+        "    return StandardScaler().fit_transform(df)\n"
+        "def train(X_train, y_train):\n"
+        "    return None\n"
+        "def evaluate(model, X_test, y_test):\n"
+        "    return {}\n"
+        "def main():\n"
+        "    pass\n"
+    )
+    fragment = "def train(X, y):\n    return 1\n"
+    assert len(cg.leakage_violations(original)) == 2, "premise"
+    assert cg.leakage_violations(fragment) == [], "premise: the fragment looks clean"
+
+    class _Resp:
+        def __init__(self, content):
+            self.content = content
+
+    class _FakeLLM:
+        def __init__(self):
+            self.calls = 0
+
+        def invoke(self, messages):
+            self.calls += 1
+            return _Resp(original if self.calls == 1 else fragment)
+
+    monkeypatch.setattr(cg, "get_codegen_llm", lambda **kw: _FakeLLM())
+    monkeypatch.setattr(
+        "sandbox.executor.execute_with_retry",
+        lambda **kw: {"success": True, "stdout": "SYNTAX_OK", "final_code": "",
+                      "attempts": 1, "last_error": "", "output_csv_path": ""},
+    )
+
+    out = cg.run_code_generator({
+        "provider": "anthropic",
+        "api_key": "not-a-real-key",
+        "output_dir": str(tmp_path),
+        "csv_path": "",
+        "evaluation_result": {"winner_model": "random_forest"},
+        "dataset_profile": {"task_type": "classification", "target_column": "t"},
+        "feature_result": {},
+        "model_results": {"random_forest": {"metrics": {"auc": 0.8}}},
+        "logs": [],
+    })
+
+    shipped = out["deployment_artifacts"]["pipeline_code"]
+    assert shipped.strip() != fragment.strip(), "a fragment replaced the whole script"
+    assert "WARNING" in "\n".join(out["logs"]), (
+        "the original still leaks, so the run must say so rather than report clean"
+    )
