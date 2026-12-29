@@ -32,8 +32,12 @@ byte-identical, and a diff means something moved. Report the diff rather than
 committing it.
 
 Then read `eval_sop/results/summary.json` for the figure. `paired_tests` holds
-the comparisons; each entry has `mode`, `n_datasets`, `mean_diff`, `ci95`,
-`wilcoxon_p` and `holm_p`.
+the comparisons. Each entry is identified by **`a` and `b`** — the arm pair —
+plus `mode`; without those three you cannot tell which comparison you are
+looking at. It then carries `n_datasets`, `mean_diff`, `median_diff`, `ci95`,
+`wilcoxon_p`, `holm_p`, `family`, and `wins` / `losses` / `ties`. Quote the
+win/loss/tie counts: six datasets at 1W/5L is a different sentence from a
+p-value.
 
 ## The mistake to avoid
 
