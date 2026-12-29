@@ -44,14 +44,27 @@ overstating.
 
 ## The hook that watches the rule
 
-`.claude/hooks/new-fits-need-a-reason.py` runs after every edit and compares
-the fits in `agents/`, `core/`, `pipeline/`, `api/` and `sandbox/` against
-`.claude/hooks/known-fits.json`, which lists the three legitimate ones with a
-sentence each on why they are safe. A fit that is not on that list gets
-reported to me.
+`.claude/hooks/new-fits-need-a-reason.py` runs after an `Edit`, `Write`,
+`MultiEdit` or `Bash` call and compares the fits in `agents/`, `core/`,
+`pipeline/`, `api/` and `sandbox/` against `.claude/hooks/known-fits.json`,
+which lists the three legitimate ones with a sentence each on why they are
+safe. A fit in a place that is not on that list gets reported to me. `Bash` is
+in there because edits here are often made with `sed` or a heredoc, and a hook
+that does not run is indistinguishable from one that finds nothing; it costs
+about 150ms a call, so drop it from the matcher if that becomes annoying.
 
-It does not decide whether a fit is wrong — a fit leaks only if it sees rows it
-should not, and that depends where the split is. It makes me look.
+**It watches for new fit _sites_, not for leaks.** It compares the set of
+places that fit something. Change what an allowed place fits —
+
+```
+-  pipe.fit(X_train, y_train)
++  pipe.fit(pd.concat([X_train, X_test]), y_all)
+```
+
+— and the key is unchanged, so this hook says nothing. Moving the split below
+the fit is equally invisible. That is the likeliest real regression in this
+repo, and nothing automated guards it: read the diff. Nor does the hook judge a
+fit, since a fit leaks only if it sees rows it should not. It makes me look.
 
 If you add a fit, add the key with a reason. If you cannot write the reason,
 that is the answer. If the baseline file goes missing the hook says so loudly

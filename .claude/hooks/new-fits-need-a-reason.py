@@ -1,17 +1,28 @@
 #!/usr/bin/env python3
 """
-After an edit to product code, say whether a NEW fit appeared.
+After an edit, say whether a NEW fit SITE appeared in product code.
 
-Why this exists: the leakage rule in CLAUDE.md is broken by one-line changes
-that leave the whole test suite green, because nothing in the suite asserts
-how many things get fitted or where. The check-the-leakage-rule skill asks a
-reader to grep for fits and compare against a remembered list, which only
-helps the reader who remembers to run it. This runs whether or not anyone
-remembers.
+Read that sentence literally, because an earlier version of this docstring did
+not. It compares the SET OF PLACES that fit something against a list of the
+places allowed to. It is blind to an allowed place changing what it fits.
 
-What it does NOT do, and cannot: decide whether a fit is wrong. A fit is a
-leak only if it sees data it should not, and that depends on where the split
-is. This tells you a fit is new and makes you look. The looking is yours.
+What it catches: a fit appearing somewhere new -- a scaler in `preprocess`, a
+bare `scale(df[c])`, a fit at module level, in a class, in a nested function,
+in a comprehension. Fourteen such variants were planted and all fourteen were
+reported with file, line, method and scope.
+
+What it does NOT catch, and this is the likeliest real regression here:
+
+    -  pipe.fit(X_train, y_train)
+    +  pipe.fit(pd.concat([X_train, X_test]), y_all)
+
+The key `model_trainer.py::_train_single_model>_train::fit` is unchanged, so
+this hook says nothing. Moving `train_test_split` below the fit is equally
+invisible. Verified by planting it and watching the hook exit 0. Nothing here
+guards the one fit that already exists going bad -- read the diff.
+
+Nor does it judge a fit. A fit leaks only if it sees rows it should not, which
+depends on where the split is. It tells you a site is new and makes you look.
 
 Exit 2 so the message reaches the agent rather than the void.
 """
@@ -43,12 +54,18 @@ FITTING_FUNCTIONS = frozenset(
 WATCHED = ("agents", "core", "pipeline", "api", "sandbox")
 
 
-def fits_in(path: pathlib.Path, root: pathlib.Path) -> dict[str, int]:
+def fits_in(
+    path: pathlib.Path, root: pathlib.Path, unreadable: list[str]
+) -> dict[str, int]:
     """Every fitting call in one file, as key -> line number."""
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"))
-    except (SyntaxError, UnicodeDecodeError, OSError):
-        return {}  # mid-edit or unreadable: not our business
+    except (SyntaxError, UnicodeDecodeError, OSError) as exc:
+        # An unparseable file hides every fit in it. PostToolUse fires after a
+        # COMPLETED write, so this is more likely a broken file than a
+        # half-typed one -- worth saying rather than swallowing.
+        unreadable.append(f"{path.relative_to(root).as_posix()}: {type(exc).__name__}")
+        return {}
 
     rel = path.relative_to(root).as_posix()
     found: dict[str, int] = {}
@@ -84,9 +101,15 @@ def main() -> int:
     except (json.JSONDecodeError, ValueError):
         return 0
 
-    edited = (payload.get("tool_input") or {}).get("file_path") or ""
-    if not edited.endswith(".py"):
-        return 0
+    # No filter on WHAT was edited, deliberately. An earlier version returned
+    # early unless the path ended in ".py", which skipped Foo.PY (importable on
+    # this filesystem), notebooks, and -- the one that matters -- every edit
+    # made with sed or a heredoc, since those arrive as Bash. A hook that does
+    # not run is indistinguishable from one that finds nothing. The scan costs
+    # ~150ms, nearly all interpreter startup, over 27 files.
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        tool_input = {}
 
     # Deliberately NOT gated on whether the edited file sits in a watched
     # folder. Working out where an edited path lives is the one thing here that
@@ -116,14 +139,26 @@ def main() -> int:
         return 2
 
     current: dict[str, int] = {}
+    unreadable: list[str] = []
     for folder in WATCHED:
         base = root / folder
         if base.is_dir():
             for py in sorted(base.rglob("*.py")):
-                current.update(fits_in(py, root))
+                current.update(fits_in(py, root, unreadable))
 
     new = {k: v for k, v in current.items() if k not in allowed}
+    # A listed fit whose code is gone leaves a reason sentence that will later
+    # bless an unrelated fit landing at the same key.
+    stale = [k for k in allowed if k not in current]
+
     if not new:
+        if unreadable or stale:
+            note = ["", "The leakage hook could not check everything:", ""]
+            note += [f"  unreadable: {u}" for u in unreadable]
+            note += [f"  listed in known-fits.json but no longer in the code: {k}" for k in stale]
+            note.append("")
+            sys.stderr.write("\n".join(note))
+            return 2
         return 0
 
     lines = [
@@ -149,6 +184,8 @@ def main() -> int:
         "answer.",
         "",
     ]
+    lines += [f"  (unreadable, so unchecked: {u})" for u in unreadable]
+    lines += [f"  (stale entry, code gone: {k})" for k in stale]
     sys.stderr.write("\n".join(lines))
     return 2
 

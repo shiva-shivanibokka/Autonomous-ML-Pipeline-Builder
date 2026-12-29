@@ -7,7 +7,7 @@
     "edits above a fit do not disturb them."
   ],
   "allowed": {
-    "agents/model_trainer.py::_train_single_model>_train::fit": "The one legitimate estimator fit. It fits Pipeline([(prep, clone(preprocessor)), (model, estimator)]) on the training split, which is the shape ADR 0002 requires: the preprocessor is re-fit inside each CV fold.",
+    "agents/model_trainer.py::_train_single_model>_train::fit": "The one legitimate estimator fit. It fits Pipeline([(prep, clone(preprocessor)), (model, estimator)]) on the training split -- train_test_split runs in run_model_trainer, before this function is called -- which is the shape ADR 0002 requires. (The re-fit-per-fold the ADR also requires happens in _cross_validate's cross_val_score, not here: this is one fit on the whole training split.) NOTE: this hook only checks that the fit is HERE, not what it is handed. Re-pointing it at the full frame is invisible to the hook; read the diff.",
     "agents/model_trainer.py::run_model_trainer::fit_transform": "LabelEncoder on the target column. Learns a class vocabulary, not a statistic, so running it over the whole column leaks nothing.",
     "core/rag/retriever.py::_build::fit_transform": "TF-IDF over knowledge/*.md. The corpus is documentation checked into the repo, not the user's dataset."
   }

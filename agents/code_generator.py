@@ -152,7 +152,7 @@ def leakage_violations(code: str) -> list[str]:
         """`LabelEncoder().fit_transform(y)` -- relabelling the target.
 
         Exempt because it learns a class vocabulary and no statistic: the
-        trainer does the same thing on the full column (model_trainer.py:434).
+        trainer does the same thing on the full column (model_trainer.py:476).
         Only the directly-constructed form is recognised; `le = LabelEncoder()`
         followed by `le.fit_transform(y)` is indistinguishable from any other
         receiver and is still flagged.
