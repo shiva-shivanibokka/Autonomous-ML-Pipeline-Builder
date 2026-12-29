@@ -64,6 +64,8 @@ manufacture the LightGBM win.
 
 ## Why this project is interesting
 
+- **If you only read one other file:** [`docs/working-with-ai-tools.md`](docs/working-with-ai-tools.md) — the leak that shipped in the demo artifact despite a prompt and an ADR forbidding it, why the 92-test suite stayed green, and what an enforceable rule looks like instead.
+
 Most early-career ML projects are a notebook with a model that was never deployed and quietly leaks test data into training. This one is built the other way around:
 
 - **No leakage in the preprocessing path.** Preprocessing is a scikit-learn `Pipeline` fit on the training fold only, validated with k-fold cross-validation. ([ADR 0002](docs/adr/0002-leakage-safe-pipeline.md)) **This is a structural guarantee about the pipeline, not a leakage check on the generated features** — see the known defects below, where "leakage-safe feature engineering" is enforced only by the prompt and `leakage_warnings` is hard-coded empty.
