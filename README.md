@@ -13,7 +13,7 @@
 > ### Recruiter TL;DR
 > - **What it is:** a full-stack AI system that turns a raw CSV + a plain-English goal into a trained, SHAP-explained, deployment-ready ML model — built end to end by a 7-agent LangGraph crew, with a Next.js console that streams every agent's work in real time.
 > - **Hardest problem solved:** eliminating train/test **data leakage** across the whole flow (preprocessing is a scikit-learn `Pipeline` fit on the training fold only) *and* shipping a **runnable** artifact — the full pipeline serializes to `model.pkl`, so the generated FastAPI service predicts on raw input with zero training/serving skew.
-> - **Production concerns are addressed, not gestured at:** 92 automated tests (CI-green), structured JSON logging + Prometheus metrics, security hardening (no arbitrary file reads, sandboxed code execution, keys never stored), a Docker image built on every push, and a Cloud Run + Vercel deployment path with a documented runbook.
+> - **Production concerns are addressed, not gestured at:** 101 automated tests (CI-green), structured JSON logging + Prometheus metrics, security hardening (no arbitrary file reads, sandboxed code execution, keys never stored), a Docker image built on every push, and a Cloud Run + Vercel deployment path with a documented runbook.
 
 A LangGraph crew of seven agents plans the approach, profiles the data, engineers leakage-safe features, trains and cross-validates several models in parallel, explains the winner with SHAP, and emits a runnable FastAPI + Docker inference bundle. A Next.js console streams every agent's work in real time.
 
@@ -111,8 +111,35 @@ flowchart LR
 | 3 | **Feature Engineer** | Generates & runs leakage-safe structural preprocessing in a sandbox; self-corrects on failure. |
 | 4 | **Model Trainer** | Trains 3–5 models **in parallel** (`asyncio`), each as a leakage-safe pipeline with k-fold CV. |
 | 5 | **Evaluator** | Deterministically selects the winner, runs SHAP on the held-out test set, flags fairness risks, persists `model.pkl`. |
-| 6 | **Code Generator** | Writes a clean, documented `pipeline.py`. |
+| 6 | **Code Generator** | Writes a clean, documented `pipeline.py`, then **AST-checks it for fits outside `train()`** and asks for a correction if it finds any. See the note below. |
 | 7 | **Deployment Agent** | Emits a FastAPI inference endpoint, Dockerfile, and OpenAPI spec. |
+
+> ⚠️ **The recorded demo's `pipeline.py` predates that constraint and leaks.**
+> `web/public/demo/artifacts/pipeline.py:162` fits a `StandardScaler` on every
+> row inside `preprocess(df)`, and the split is not until `:380`. The old prompt
+> mandated `preprocess(df)` → `train(X_train, y_train)` and never mentioned
+> leakage, so a global scaler was the natural thing to write — in the project
+> whose headline claim is leakage-safety. The prompt now requires an unfitted
+> `ColumnTransformer` fitted only inside `train()`, and the retrieval that
+> grounds it now pulls `knowledge/data_leakage.md` (measured: top hit at 0.378,
+> against 0.064 and rank 3 before). That doc *displaces* rather than joins the
+> model-selection one: `retrieve_context` budgets 1800 characters and the two
+> hits are 964 + 1007, so only the first is injected.
+>
+> **And it is enforced, not only asked for.** `leakage_violations()` walks the
+> AST of every generated script and names any `fit`/`fit_transform`/
+> `fit_predict`/`fit_resample`/`partial_fit` outside `train()`; the run then
+> takes one corrective round-trip and, if the script still fits outside
+> `train()`, says so in the run log instead of shipping it quietly. The gate is
+> tested against the leaky artifact this repo actually shipped, which it
+> flags. What it deliberately does not catch: a statistic written in plain
+> pandas (`fillna(df[c].median())`), which fits nothing and cannot be told from
+> a log line, and `cross_validate` on the full frame. A broader check would fire
+> on logging and get switched off.
+>
+> The committed artifact is left as recorded rather than hand-edited —
+> regenerating it needs a key and a live run. `model.pkl` was never affected:
+> it is the leakage-safe `Pipeline`.
 
 A **self-correction loop** wraps sandboxed execution: when generated code fails, the traceback is fed back to the LLM to fix it (up to 3 attempts).
 
@@ -132,7 +159,7 @@ Real capabilities exercised in this repo (mapped to how they're usually named), 
 | **Application security** | Server-issued upload IDs (no arbitrary file read), sandboxed execution, no stored keys, CORS allowlist, fail-loud prod boot |
 | **Containerization & CI/CD** | Non-root Dockerfile built in CI, GitHub Actions (lint + test + image build + frontend build) |
 | **Cloud-native deployment (GCP Cloud Run · Vercel)** | Deploy script + runbook (`deploy/`) — configured, not yet live |
-| **Automated testing** | 92 pytest tests incl. security, ML-correctness, RAG-quality, and regression checks (`tests/`) |
+| **Automated testing** | 101 pytest tests incl. security, ML-correctness, RAG-quality, and regression checks (`tests/`) |
 | **Frontend engineering** | Next.js (App Router) + TypeScript console with live streaming (`web/`) |
 
 ## Tech stack
@@ -229,7 +256,7 @@ curl -O http://localhost:8000/pipeline/<pipeline_id>/artifacts/model.pkl
 
 ```bash
 pip install -r requirements-dev.txt
-ALLOW_LOCAL_EXEC=true pytest -q          # 92 tests (1 skips without the E2B extra)
+ALLOW_LOCAL_EXEC=true pytest -q          # 101 tests (1 skips without the E2B extra)
 ruff check .                             # lint
 ```
 

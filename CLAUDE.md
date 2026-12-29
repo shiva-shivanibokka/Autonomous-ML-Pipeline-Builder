@@ -59,7 +59,7 @@ reads an API key directly and arguably should not.
 ## Commands
 
 ```
-pytest -q                          # 92 tests: 91 pass, 1 skips without the E2B extra
+pytest -q                          # 101 tests: 100 pass, 1 skips without the E2B extra
 ruff check .                       # lint
 uvicorn api.main:app --reload --port 8000
 docker compose up --build          # whole stack: mlflow, api, web

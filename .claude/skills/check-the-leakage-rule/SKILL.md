@@ -27,7 +27,7 @@ Two things to know before starting:
 git diff HEAD -- agents/ pipeline/ core/
 ```
 
-The rule is broken by one-line changes that leave all 92 tests green, so read
+The rule is broken by one-line changes that leave all 101 tests green, so read
 the change before running anything. If the diff is empty, nothing below can
 have regressed — go straight to step 5 if the question is about a generated
 artifact.
@@ -96,21 +96,38 @@ confirm `selection_basis()` (`evaluator.py:100`) still reports `"holdout"` there
 
 ## 5. The code this thing ships
 
-Steps 1–4 are about the trainer. They say nothing about the two artifacts the
-system hands a user, and **one of them leaks today.**
+Steps 1–4 are about the trainer. `pipeline.py`, the readable script the Code
+Generator emits, does **not** inherit the trainer's guarantee — it is generated
+text. What constrains it is `leakage_violations()` in `code_generator.py`: an
+AST walk that names any fit outside `train()`, run on every generated script,
+with one corrective round-trip and a loud log line if the script still fits
+outside `train()`.
 
-`pipeline.py`, the readable script the Code Generator emits, runs
-`preprocess(df)` over the whole frame and only then splits. The committed demo
-artifact does exactly that: `web/public/demo/artifacts/pipeline.py:162` fits a
-`StandardScaler` on every row, inside `preprocess`, with the split not until
-`:380`. The prompt makes it near-inevitable — `code_generator.py:35-37` mandates
-`preprocess(df)` → `train(X_train, y_train)` → `evaluate(...)` and never
-mentions leakage. `model.pkl` is a different artifact and is fine: it is the
-leakage-safe sklearn `Pipeline`.
+To check a script yourself:
 
-So when reading any generated `pipeline.py`, check where the split is relative
-to every transform that learns a parameter. Do not assume it inherits the
-trainer's guarantee. It does not.
+```
+python -c "import sys; from agents.code_generator import leakage_violations; print(leakage_violations(open(sys.argv[1],encoding='utf-8').read()) or 'clean')" <path>
+```
+
+The gate is narrow on purpose: a statistic written in plain pandas fits nothing
+and cannot be told from a log line, so it is not caught. Read the script for
+that yourself.
+
+It used to leak, and the committed demo artifact still does:
+`web/public/demo/artifacts/pipeline.py:162` fits a `StandardScaler` on every
+row inside `preprocess(df)`, with the split not until `:380`. That artifact is
+kept as recorded rather than hand-edited. The cause was the prompt, which
+mandated `preprocess(df)` → `train(X_train, y_train)` and never mentioned
+leakage; it now requires an unfitted `ColumnTransformer` fitted only inside
+`train()`, the grounding retrieval pulls `knowledge/data_leakage.md`, and the
+gate above checks the result. `tests/test_regressions.py` pins all three, and
+runs the gate over that leaky committed artifact — it flags it.
+
+`model.pkl` was never affected: it is the leakage-safe sklearn `Pipeline`.
+
+So when reading any generated `pipeline.py` — including a fresh one — check
+where the split sits relative to every transform that learns a parameter. The
+prompt plus the gate make the right shape likely; neither makes it certain.
 
 ## 6. The generated feature code
 
