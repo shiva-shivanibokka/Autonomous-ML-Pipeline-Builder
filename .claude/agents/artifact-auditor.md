@@ -70,7 +70,7 @@ a quiet way to inflate a tree model's apparent fit. Compare
 one, because the obvious-looking version of it is false.
 
 `feature_schema.json` is built from the **post**-feature-engineering CSV
-(`model_trainer.py:412-430` reads `transformed_csv_path`; the comment there
+(`model_trainer.py:443-445` reads `transformed_csv_path`; the comment there
 saying "RAW input schema (before any preprocessing)" means before the
 `ColumnTransformer`, not before feature engineering —
 `tests/test_graph_e2e.py:161` asserts a derived column is in the schema). The

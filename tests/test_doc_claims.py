@@ -18,7 +18,16 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
-#: Every place a total is written, and the pattern that finds it there.
+#: Every place a LIVE total is written, and the pattern that finds it there.
+#:
+#: Not every place a number appears. RESULTS.md records per-commit counts
+#: ("83 / 85 / 86 ... at the head", "92 passed at the pin after the fix") and
+#: README's working-with-ai-tools line says what the suite was WHEN the leak
+#: shipped. Those are history and must not be rewritten to today's figure --
+#: doing so would falsify the record this repo's whole argument rests on.
+#: The docstring here used to claim it covered every total, which is how
+#: README's "92-test suite" read as a stale live count rather than history;
+#: that line now says "the then 92-test suite" instead.
 CLAIMS = {
     "README.md": (
         r"(\d+) automated tests",

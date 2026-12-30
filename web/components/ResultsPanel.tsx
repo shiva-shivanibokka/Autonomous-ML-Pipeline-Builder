@@ -22,7 +22,11 @@ function metricColumns(rows: ComparisonRow[]): string[] {
 }
 
 const COL_LABEL: Record<string, string> = {
-  cv_mean: "cv (f1/r²)",
+  // Not "cv (f1/r²)": the real scorer comes from cv_scorer_for(primary_metric,
+  // ...) and varies by task, so naming two of them mislabels the rest. A model
+  // whose CV was skipped or failed now carries null here and is dropped from
+  // the table entirely, rather than shown as 0.
+  cv_mean: "cv mean",
   train_time_s: "time (s)",
 };
 

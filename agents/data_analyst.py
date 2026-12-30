@@ -55,6 +55,23 @@ def _profile_dataframe(df: pd.DataFrame) -> dict:
     # `infer_datetime_format` has been a no-op since pandas 2.0 (inference is the
     # default) and only produced a deprecation warning on every column.
     for col in categorical_cols[:]:
+        values = df[col].dropna()
+
+        # An all-null column parses trivially, so it used to be declared a
+        # datetime and removed from categorical_cols -- and the generated
+        # ColumnTransformer then encodes neither.
+        if values.empty:
+            continue
+
+        # Bare four-digit strings ("2021", "2022") are read by pandas as
+        # years, so a product code, a model year or a postcode was taken as a
+        # date on the strength of that alone. A column whose every value is
+        # four digits is a code until something says otherwise: a real date
+        # column carries a separator or a month name.
+        as_text = values.astype(str).str.strip()
+        if as_text.str.fullmatch(r"\d{4}").all():
+            continue
+
         try:
             # This probe is expected to fail on most columns, and pandas warns
             # once per column about falling back to dateutil. The failure is

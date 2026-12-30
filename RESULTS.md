@@ -32,7 +32,7 @@ Base commit: `8987d6f` (main). All work is on `sop-eval`. Nothing was pushed.
 ## 1. Setup
 
 **Datasets.** 15 classification datasets from the OpenML-CC18 suite (suite 99),
-540–3,196 rows, 4–41 features, 2–7 classes. Five have categorical features and
+540–3,196 rows, 4–41 features, 2–7 classes. Six have categorical features and
 three have missing values.
 
 *Selection rule (stated after the fact):* hand-picked from the 42 CC18 datasets
@@ -45,8 +45,9 @@ dresses-sales, kc2, cylinder-bands, balance-scale, analcatdata_dmft,
 analcatdata_authorship, tic-tac-toe, vowel, MiceProtein, cnae-9, pc1,
 banknote-authentication, pc4, pc3, semeion, car, mfeat-morphological,
 mfeat-zernike, mfeat-factors, mfeat-karhunen, mfeat-fourier, mfeat-pixel,
-segment, ozone-level-8hr, madelon, dna, splice. The 15 of these with ≤60
-features were used as a robustness set (section 2c). The OpenML default target is used. IDs, versions and
+segment, ozone-level-8hr, madelon, dna, splice. The 16 of these with ≤60
+features were used as a robustness set (section 2c; splice was added later,
+which is where the 15 this line used to say came from). The OpenML default target is used. IDs, versions and
 shapes are in `eval_sop/datasets.json`. Fetch them with
 `python eval_sop/fetch_datasets.py` (the CSVs are git-ignored).
 
@@ -94,10 +95,19 @@ does not support NumPy 2.5).
 
 **Test-set-dependent choices (disclosure).** One decision in the system arms is
 made from data that includes the test rows: `run_model_trainer`
-(`agents/model_trainer.py:439-446`) computes the imbalance weight from the whole
-label column, and only splits at line 452-455. So the GBMs' `scale_pos_weight`
-and the RF's `class_weight` reflect class proportions that include the test
-labels, while the `logreg`/`lgbm`/`xgb` baselines get no weighting at all. The
+(`agents/model_trainer.py:482-487`) computes the imbalance weight from the whole
+label column, and only splits at line 496-498. So the GBMs' `scale_pos_weight`
+reflects class proportions that include the test labels, while the
+`logreg`/`lgbm`/`xgb` baselines get no weighting at all.
+
+The RF is a weaker channel than this paragraph used to claim. It is passed the
+literal `class_weight="balanced"` (`model_trainer.py:159`), and sklearn then
+derives the weights from `y_train` alone -- so no test-row proportion reaches
+the RF's weights. What the whole-column computation decides for it is only
+whether weighting is switched on at all (`is_imbalanced = scale_pos > 1`,
+`:94`), a one-bit channel. The old wording erred toward claiming a bigger leak
+than exists, which is the safe direction for a disclosure and still wrong as a
+description of the code. The
 split is stratified, so the quantity barely moves — over the 11 binary datasets
 × 3 seeds the weight differs from its train-only value by at most 0.063 (on a
 weight of 10.7, i.e. 0.6%) — but it is still a real test-set-touching decision
@@ -259,7 +269,7 @@ bug does **not** explain the non-replication in section 2c.
   CV AUC) beat default LightGBM by +0.010 AUC on average over these 15 CC18
   datasets (Holm p = 0.040). This measures "3 configured candidates + CV
   selection vs one default model", not anything learned by the system, and it
-  did **not** replicate on the robustness set (+0.003, Holm p = 0.41).
+  did **not** replicate on the robustness set (+0.003, Holm p = 0.39).
 - The same pipeline beat default XGBoost by +0.012 AUC, but that does not
   survive Holm correction (Holm p = 0.062).
 - The fixed pipeline is **not significantly different** from FLAML at a nominal

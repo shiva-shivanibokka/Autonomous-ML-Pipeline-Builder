@@ -24,7 +24,7 @@ cross-validated before the final fit, so the preprocessor is re-fit inside each
 fold. Call `.fit()` on the full `X` anywhere and the claim is gone — quietly,
 with every test still green. Right now exactly one estimator is fitted on data
 in product code, `model_trainer.py:311`. The only other fits are a
-`LabelEncoder` on the target (`:434` — a relabelling, not a statistic) and the
+`LabelEncoder` on the target (`:476` — a relabelling, not a statistic) and the
 TF-IDF index over `knowledge/` (`retriever.py:103`). Keep that list short.
 
 **Three things this rule does not cover.** Say so plainly rather than letting
@@ -34,7 +34,7 @@ overstating.
 1. It cannot catch a leaky feature the Feature Engineer invented, and nothing
    checks for one at run time (defect 1 below).
 2. `scale_pos` — the class-imbalance weight handed to every model — is computed
-   from the **whole** label column before the split (`model_trainer.py:438-445`,
+   from the **whole** label column before the split (`model_trainer.py:482-487`,
    split at `:454`). `RESULTS.md` lists this under test-set-dependent choices.
 3. Above 50,000 training rows CV is skipped and `cv_mean` is a hard-coded `0.0`
    (`model_trainer.py:264`). When no model has a valid CV score the evaluator
@@ -45,7 +45,7 @@ overstating.
 ## The hook that watches the rule
 
 `.claude/hooks/new-fits-need-a-reason.py` runs after an `Edit`, `Write`,
-`MultiEdit` or `Bash` call and compares the fits in `agents/`, `core/`,
+`Bash`, `PowerShell` or `NotebookEdit` call and compares the fits in `agents/`, `core/`,
 `pipeline/`, `api/` and `sandbox/` against `.claude/hooks/known-fits.json`,
 which lists the three legitimate ones with a sentence each on why they are
 safe. A fit in a place that is not on that list gets reported to me. `Bash` is
@@ -53,8 +53,18 @@ in there because edits here are often made with `sed` or a heredoc, and a hook
 that does not run is indistinguishable from one that finds nothing; it costs
 about 150ms a call, so drop it from the matcher if that becomes annoying.
 
+The matcher used to read `Edit|Write|MultiEdit|Bash`. `MultiEdit` is not a
+tool this harness exposes, so that was a dead entry, and `PowerShell` was
+missing -- which on Windows is a separate tool from `Bash`, so the heredoc
+rationale above had a hole on the exact machine this repo is developed on.
+
 **It watches for new fit _sites_, not for leaks.** It compares the set of
-places that fit something. Change what an allowed place fits —
+places that fit something, and -- since this was fixed -- how many sites share
+one place. It used to key on path::scope::method alone and store a single line
+number, so a second fit added inside an already-blessed scope collapsed into
+the first and was invisible; a `.fit(pd.concat([X_train, X_test]))` planted
+beside the legitimate fit produced no output at all. Keys still carry no line
+numbers, so edits above a fit still do not disturb the baseline. Change what an allowed place fits —
 
 ```
 -  pipe.fit(X_train, y_train)
@@ -88,7 +98,7 @@ reads an API key directly and arguably should not.
 ## Commands
 
 ```
-pytest -q                          # 108 tests: 107 pass, 1 skips without the E2B extra
+pytest -q                          # 116 tests: 115 pass, 1 skips without the E2B extra
 ruff check .                       # lint
 uvicorn api.main:app --reload --port 8000
 docker compose up --build          # whole stack: mlflow, api, web
@@ -121,7 +131,7 @@ Both are stated in the README and measured in `RESULTS.md`, on purpose.
 1. `leakage_warnings` is hard-coded to `[]` (`feature_engineer.py:172`). The
    field a reader takes for a leakage audit is always empty.
 2. XGBoost drops out on any target not coded `0..K−1` — 1/2, or 1/2/3 — because
-   the trainer label-encodes only string targets (`model_trainer.py:433`). The
+   the trainer label-encodes only string targets (`model_trainer.py:475`). The
    failure is logged, but the run's status stays success and it finishes one
    candidate short of its plan.
 

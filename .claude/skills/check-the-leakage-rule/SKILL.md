@@ -12,7 +12,7 @@ separately, and say which you answered.
 
 Two things to know before starting:
 
-- **The code's comments are not evidence.** `model_trainer.py:447-448` says "No
+- **The code's comments are not evidence.** `model_trainer.py:489-490` says "No
   leakage" directly *below* `scale_pos`, which is computed from the whole label
   column three lines above it. The comment is about the lines after it. A
   reader skimming for reassurance finds it anyway.
@@ -27,7 +27,7 @@ Two things to know before starting:
 git diff HEAD -- agents/ pipeline/ core/
 ```
 
-The rule is broken by one-line changes that leave all 108 tests green, so read
+The rule is broken by one-line changes that leave all 116 tests green, so read
 the change before running anything. If the diff is empty, nothing below can
 have regressed — go straight to step 5 if the question is about a generated
 artifact.
@@ -35,19 +35,26 @@ artifact.
 ## 2. The fit tripwire
 
 ```
-grep -rn "\.fit(\|fit_transform\|fit_predict\|partial_fit\|fit_resample" --include=*.py agents/ pipeline/ core/ api/ sandbox/
+grep -rn "\.fit(\|fit_transform\|fit_predict\|partial_fit\|fit_resample" --include=*.py --exclude=code_generator.py agents/ pipeline/ core/ api/ sandbox/
 ```
+
+`code_generator.py` is excluded because it IS the gate: it names every one of
+these methods in its prompt text, its docstrings and the set it matches on, so
+including it returns eleven lines of the gate describing itself. Without the
+exclusion this command returns fourteen, and the instruction below then
+produces eleven false findings. It did: the count was right when the skill was
+written (`cfbc004`) and the commits that hardened the gate pushed it to 14.
 
 Three lines are expected:
 
 | Line | What it is |
 |---|---|
 | `model_trainer.py:311` | `pipe.fit(X_train, y_train)` — the only estimator fitted on data |
-| `model_trainer.py:434` | `LabelEncoder` on the target — a relabelling, not a statistic |
+| `model_trainer.py:476` | `LabelEncoder` on the target — a relabelling, not a statistic |
 | `retriever.py:103` | TF-IDF over `knowledge/` — nothing to do with the dataset |
 
 A fourth line is a finding: work out what it is fitted on and whether that
-happens before `train_test_split` (`model_trainer.py:454`).
+happens before `train_test_split` (`model_trainer.py:496`).
 
 This is a tripwire for an added sklearn fit, nothing more. It does not cover
 `eval_sop/` (three real fits live there), `scripts/`, `web/`, or any code the
@@ -62,7 +69,7 @@ Know them so you can tell a fifth from the four.
 
 | Quantity | Where | Reaches |
 |---|---|---|
-| `scale_pos` | `model_trainer.py:438-445` | `scale_pos_weight` / `class_weight` on every model |
+| `scale_pos` | `model_trainer.py:482-487` | `scale_pos_weight` / `class_weight` on every model |
 | `is_imbalanced`, `class_ratio` | `data_analyst.py:99-109` | the dataset profile → interpolated into the Feature Engineer's prompt (`feature_engineer.py:67,87`) and the Code Generator's (`code_generator.py:111`) |
 | `missing_pct` | `data_analyst.py:71` | the same profile, the same prompts |
 | outlier flags (`quantile`) | `data_analyst.py:81` | the same profile, the same prompts |
@@ -72,7 +79,7 @@ the test labels shapes the *code* that then preprocesses the data, which is a
 longer causal chain than a hyperparameter.
 
 One more sits in that stretch and is benign: `_build_preprocessor(X)`
-(`model_trainer.py:449`, five lines before the split) reads the full frame's
+(`model_trainer.py:491`, five lines before the split) reads the full frame's
 dtypes to decide which columns are numeric or categorical. It fits nothing. The
 exposure is schema-level only — a column whose dtype is decided by a test-row
 value lands in a different branch. Note it, don't report it as a leak.

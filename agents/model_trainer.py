@@ -259,10 +259,19 @@ def _cross_validate(
     task_type: str,
     primary_metric: str = "",
     seed: int = 42,
-) -> tuple[float, float, str]:
-    """Leakage-free CV score (prep is re-fit inside each fold). Skips huge datasets."""
+) -> tuple[float | None, float | None, str]:
+    """Leakage-free CV score (prep is re-fit inside each fold). Skips huge datasets.
+
+    Returns `None` for the score when no CV was run. It used to return 0.0,
+    which the evaluator copied into comparison_table and the console rendered
+    as a number in ordinary styling -- so every model on a dataset above the
+    row cap showed cv = 0, unmarked. `cv_metric` is the only field that says
+    "skipped" or "failed", and the console keeps only numeric columns, so it
+    is structurally unable to display it. For a regression run the harm is
+    worse: with neg_root_mean_squared_error, 0.0 is the BEST attainable score.
+    """
     if len(X_train) > _CV_ROW_CAP:
-        return 0.0, 0.0, "skipped(n>cap)"
+        return None, None, "skipped(n>cap)"
     n_classes = len(np.unique(y_train)) if task_type == "classification" else 0
     scorer = cv_scorer_for(primary_metric, task_type, n_classes)
     if task_type == "classification":
@@ -274,7 +283,7 @@ def _cross_validate(
         return round(float(scores.mean()), 4), round(float(scores.std()), 4), scorer
     except Exception as exc:
         logger.warning("CV failed for a model (non-fatal): %s", exc)
-        return 0.0, 0.0, f"failed:{scorer}"
+        return None, None, f"failed:{scorer}"
 
 
 async def _train_single_model(
@@ -369,7 +378,7 @@ async def _train_single_model(
             model_object=None,
             params={},
             metrics={},
-            cv_mean=0.0,
+            cv_mean=None,
             cv_std=0.0,
             cv_metric="",
             feature_importance={},

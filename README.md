@@ -12,8 +12,8 @@
 
 > ### Recruiter TL;DR
 > - **What it is:** a full-stack AI system that turns a raw CSV + a plain-English goal into a trained, SHAP-explained, deployment-ready ML model — built end to end by a 7-agent LangGraph crew, with a Next.js console that streams every agent's work in real time.
-> - **Hardest problem solved:** eliminating train/test **data leakage** across the whole flow (preprocessing is a scikit-learn `Pipeline` fit on the training fold only) *and* shipping a **runnable** artifact — the full pipeline serializes to `model.pkl`, so the generated FastAPI service predicts on raw input with zero training/serving skew.
-> - **Production concerns are addressed, not gestured at:** 108 automated tests (CI-green), structured JSON logging + Prometheus metrics, security hardening (no arbitrary file reads, sandboxed code execution, keys never stored), a Docker image built on every push, and a Cloud Run + Vercel deployment path with a documented runbook.
+> - **Hardest problem solved:** enforcing train/test **data leakage** discipline where it can be enforced (preprocessing is a scikit-learn `Pipeline` fit on the training fold only) *and* shipping a **runnable** artifact — the full pipeline serializes to `model.pkl`, so the generated FastAPI service predicts on raw input with zero training/serving skew.
+> - **Production concerns are addressed, not gestured at:** 116 automated tests (CI-green), structured JSON logging + Prometheus metrics, security hardening (no arbitrary file reads, sandboxed code execution, keys never stored), a Docker image built on every push, and a Cloud Run + Vercel deployment path with a documented runbook.
 
 A LangGraph crew of seven agents plans the approach, profiles the data, engineers leakage-safe features, trains and cross-validates several models in parallel, explains the winner with SHAP, and emits a runnable FastAPI + Docker inference bundle. A Next.js console streams every agent's work in real time.
 
@@ -64,7 +64,7 @@ manufacture the LightGBM win.
 
 ## Why this project is interesting
 
-- **If you only read one other file:** [`docs/working-with-ai-tools.md`](docs/working-with-ai-tools.md) — the leak that shipped in the demo artifact despite a prompt and an ADR forbidding it, why the 92-test suite stayed green, and what an enforceable rule looks like instead.
+- **If you only read one other file:** [`docs/working-with-ai-tools.md`](docs/working-with-ai-tools.md) — the leak that shipped in the demo artifact despite a prompt and an ADR forbidding it, why the then 92-test suite stayed green, and what an enforceable rule looks like instead.
 
 Most early-career ML projects are a notebook with a model that was never deployed and quietly leaks test data into training. This one is built the other way around:
 
@@ -180,7 +180,7 @@ Real capabilities exercised in this repo (mapped to how they're usually named), 
 | **Application security** | Server-issued upload IDs (no arbitrary file read), sandboxed execution, no stored keys, CORS allowlist, fail-loud prod boot |
 | **Containerization & CI/CD** | Non-root Dockerfile built in CI, GitHub Actions (lint + test + image build + frontend build) |
 | **Cloud-native deployment (GCP Cloud Run · Vercel)** | Deploy script + runbook (`deploy/`) — configured, not yet live |
-| **Automated testing** | 108 pytest tests incl. security, ML-correctness, RAG-quality, and regression checks (`tests/`) |
+| **Automated testing** | 116 pytest tests incl. security, ML-correctness, RAG-quality, and regression checks (`tests/`) |
 | **Frontend engineering** | Next.js (App Router) + TypeScript console with live streaming (`web/`) |
 
 ## Tech stack
@@ -277,7 +277,7 @@ curl -O http://localhost:8000/pipeline/<pipeline_id>/artifacts/model.pkl
 
 ```bash
 pip install -r requirements-dev.txt
-ALLOW_LOCAL_EXEC=true pytest -q          # 108 tests (1 skips without the E2B extra)
+ALLOW_LOCAL_EXEC=true pytest -q          # 116 tests (1 skips without the E2B extra)
 ruff check .                             # lint
 ```
 

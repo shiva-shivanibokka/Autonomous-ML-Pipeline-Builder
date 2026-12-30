@@ -189,6 +189,16 @@ def extract_code(raw: str) -> str:
     worse outcome than leaving one odd reply alone.
     """
     text = strip_fences(raw).strip()
+
+    # strip_fences anchors on the whole reply, so one sentence after the
+    # closing fence leaves the OPENING fence in place. _drop_trailing_blocks
+    # then cuts at line 0 and returns nothing at all -- see its own guard.
+    # Take the first fenced block instead, which is what the reply meant.
+    if text.startswith("```"):
+        block = _first_fenced_block(text)
+        if block:
+            text = block
+
     if not text.startswith("{"):
         return _drop_trailing_blocks(text)
     try:
@@ -200,6 +210,26 @@ def extract_code(raw: str) -> str:
         if strings:
             return _drop_trailing_blocks(max(strings, key=len).strip())
     return text
+
+
+def _first_fenced_block(text: str) -> str:
+    """
+    The content of the first ```-delimited block, when the reply did not end
+    with its closing fence.
+
+    A model that writes the file and then adds "Let me know if you'd like
+    tests" is the ordinary case, not an odd one: the fence no longer closes
+    the reply, so strip_fences' whole-reply anchor misses and the opening
+    fence survives into the artifact.
+    """
+    lines = text.splitlines()
+    if not lines or not lines[0].lstrip().startswith("```"):
+        return ""
+    for i, line in enumerate(lines[1:], start=1):
+        if line.lstrip().startswith("```"):
+            return "\n".join(lines[1:i]).strip()
+    # No closing fence: take everything after the opening one.
+    return "\n".join(lines[1:]).strip()
 
 
 def _drop_trailing_blocks(text: str) -> str:
@@ -227,11 +257,37 @@ def _drop_trailing_blocks(text: str) -> str:
         if not line.lstrip().startswith("```"):
             continue
         candidate = "\n".join(lines[:i]).rstrip()
+
+        # An EMPTY candidate parses. Without this the function returns "\n"
+        # for any reply whose first line is a fence, and a zero-byte
+        # pipeline.py is then written, passed by the leakage gate (no fits to
+        # find), passed by the syntax check (empty parses), and reported to
+        # the API as present. Cutting here would not be dropping a trailing
+        # block -- it would mean the fence was a leading one.
+        if not candidate.strip():
+            continue
+
         try:
             ast.parse(candidate)
         except SyntaxError:
             continue
         return candidate + "\n"
+
+    # Prose BEFORE the fence ("Here is the pipeline:"), so there is no
+    # prefix to keep. Reached only when the text does not parse and no
+    # trailing cut helped, so a working file is never touched by it.
+    for i, line in enumerate(lines):
+        if not line.lstrip().startswith("```"):
+            continue
+        block = _first_fenced_block("\n".join(lines[i:]))
+        if block.strip():
+            try:
+                ast.parse(block)
+            except SyntaxError:
+                break
+            return block + "\n"
+        break
+
     return text
 
 

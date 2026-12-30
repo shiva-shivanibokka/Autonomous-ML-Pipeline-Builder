@@ -393,6 +393,26 @@ def run_code_generator(state: AgentState) -> dict:
             except Exception as exc:
                 logger.warning("Leakage correction failed (non-fatal): %s", exc)
 
+        # An empty or near-empty artifact passes every check below: there are
+        # no fits for the gate to find, "" parses, and the API's
+        # has_pipeline_code is a truthiness test. extract_code no longer
+        # produces one, but this is the check that makes the gate's verdict
+        # mean something -- a gate that certifies nothing as clean is worse
+        # than no gate, because the log says enforcement happened.
+        if len(pipeline_code.strip()) < 40:
+            logs.append(
+                f"[{timestamp}] CODE GENERATOR — FAILED: the reply yielded "
+                f"{len(pipeline_code.strip())} characters of source, which is "
+                f"not a pipeline. Nothing was validated, and the leakage gate "
+                f"reports no violations for an empty file, so it was not run."
+            )
+            return {
+                "pipeline_code": "",
+                "logs": logs,
+                "error": "code generation produced no pipeline source",
+                "status": "failed",
+            }
+
         if violations:
             logs.append(
                 f"[{timestamp}] CODE GENERATOR — WARNING: pipeline.py still fits "

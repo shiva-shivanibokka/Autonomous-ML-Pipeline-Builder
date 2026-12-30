@@ -336,7 +336,9 @@ def run_evaluator(state: AgentState) -> dict:
             row = {
                 "model": name,
                 **result.get("metrics", {}),
-                "cv_mean": result.get("cv_mean", 0.0),
+                # Not 0.0: a missing key means no CV score, and 0.0 is a
+                # real score the console renders as a measurement.
+                "cv_mean": result.get("cv_mean"),
                 "cv_std": result.get("cv_std", 0.0),
                 "train_time_s": result.get("train_time_seconds", 0),
                 "memory_mb": result.get("memory_mb", 0),

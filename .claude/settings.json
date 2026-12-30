@@ -2,7 +2,7 @@
   "hooks": {
     "PostToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|Bash",
+        "matcher": "Edit|Write|Bash|PowerShell|NotebookEdit",
         "hooks": [
           {
             "type": "command",

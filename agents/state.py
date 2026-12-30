@@ -26,7 +26,7 @@ class ModelResult(TypedDict, total=False):
     model_object: Any  # The fitted sklearn Pipeline (prep + model); not serialised in state
     params: dict[str, Any]
     metrics: dict[str, float]  # holdout: auc, f1, precision, recall, rmse, r2, etc.
-    cv_mean: float  # cross-validation score mean (leakage-free)
+    cv_mean: float | None  # CV score mean (leakage-free); None when not run
     cv_std: float  # cross-validation score std
     cv_metric: str  # which scorer the CV used (e.g. "f1_weighted", "r2")
     feature_importance: dict[str, float]  # feature_name → importance score

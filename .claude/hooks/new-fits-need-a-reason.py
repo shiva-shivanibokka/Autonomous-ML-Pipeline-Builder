@@ -68,7 +68,18 @@ def fits_in(
         return {}
 
     rel = path.relative_to(root).as_posix()
-    found: dict[str, int] = {}
+
+    # Line numbers of every call site, per key -- not one line number.
+    #
+    # This was `dict[str, int]` assigning `child.lineno`, so two call sites
+    # sharing a scope AND a method name collapsed to one entry and the later
+    # line won. A brand-new fit added inside an already-blessed scope was
+    # therefore completely invisible: planting
+    # `pipe.named_steps['prep'].fit(pd.concat([X_train, X_test]))` three lines
+    # above the blessed `pipe.fit(X_train, y_train)` produced no output at all.
+    # Keys still carry no line numbers, so ordinary edits above a fit still do
+    # not disturb the baseline -- that part of the design was right.
+    found: dict[str, list[int]] = {}
 
     def walk(node: ast.AST, scope: tuple[str, ...]) -> None:
         for child in ast.iter_child_nodes(node):
@@ -88,7 +99,9 @@ def fits_in(
                     name = func.id
                 if name:
                     where = ">".join(scope) if scope else "<module>"
-                    found[f"{rel}::{where}::{name}"] = child.lineno
+                    found.setdefault(f"{rel}::{where}::{name}", []).append(
+                        child.lineno
+                    )
             walk(child, scope)
 
     walk(tree, ())
@@ -138,7 +151,7 @@ def main() -> int:
         )
         return 2
 
-    current: dict[str, int] = {}
+    current: dict[str, list[int]] = {}
     unreadable: list[str] = []
     for folder in WATCHED:
         base = root / folder
@@ -147,6 +160,24 @@ def main() -> int:
                 current.update(fits_in(py, root, unreadable))
 
     new = {k: v for k, v in current.items() if k not in allowed}
+
+    # A blessed key holding more than one call site. The reason in the baseline
+    # was written about ONE fit; a second one in the same scope has never been
+    # reasoned about, and before the change above it could not even be seen.
+    extra = {k: v for k, v in current.items() if k in allowed and len(v) > 1}
+    if extra:
+        lines = "\n".join(
+            f"  {k} has {len(v)} call sites (lines {', '.join(map(str, v))})"
+            for k, v in sorted(extra.items())
+        )
+        sys.stderr.write(
+            f"\nA fit was added inside a scope that is already in the baseline:\n"
+            f"{lines}\n\n"
+            f"The reason recorded in .claude/hooks/known-fits.json was written "
+            f"about one call site. Say what this one fits, and on what, before "
+            f"treating it as covered by that reason.\n"
+        )
+        return 2
     # A listed fit whose code is gone leaves a reason sentence that will later
     # bless an unrelated fit landing at the same key.
     stale = [k for k in allowed if k not in current]
