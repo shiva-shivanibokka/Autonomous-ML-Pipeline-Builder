@@ -10,8 +10,10 @@ the hits, and they are the ones nobody writes down.
 The Python backend and the Next.js console are both worked on in **VS Code**,
 with **Claude Code** driving multi-file changes from the terminal. The
 project-root `CLAUDE.md` is the instruction file, `.claude/hooks/` holds the
-guards, and `.claude/skills/` holds the two procedures worth repeating. A
-JetBrains IDE is used for the sibling `inline-fim` plugin, not for this repo.
+guards, and `.claude/skills/` holds the two procedures worth repeating. The sibling `inline-fim` plugin targets JetBrains IDEs, but it is written in
+VS Code too: the only JetBrains IDE involved there is the sandbox IntelliJ that
+`./gradlew runIde` downloads and launches to exercise the plugin. No JetBrains
+IDE is used as an editor, on that repo or this one.
 
 ## 2026-12-31 — the repo's own guard caught a stale number before a human did
 
