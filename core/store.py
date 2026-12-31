@@ -91,6 +91,30 @@ class RunStore:
             ).fetchone()
         return json.loads(row[0]) if row else None
 
+    def list_recent(self, limit: int = 20) -> list[dict]:
+        """Recent runs, newest first: id, status and timestamps, no payload.
+
+        Deliberately does not return the `record` blob. A listing is for
+        choosing which run to look at, and a run's state carries fitted model
+        objects and whole dataframes -- returning those by default is how a
+        listing becomes a memory problem and, over MCP, a context problem.
+        """
+        with self._lock, sqlite3.connect(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT id, created_at, updated_at, status FROM runs"
+                " ORDER BY created_at DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        return [
+            {
+                "pipeline_id": r[0],
+                "created_at": r[1],
+                "updated_at": r[2],
+                "status": r[3],
+            }
+            for r in rows
+        ]
+
     def _sweep(self, now: float) -> None:
         cutoff = now - self.ttl_seconds
         with self._lock, sqlite3.connect(self.db_path) as conn:

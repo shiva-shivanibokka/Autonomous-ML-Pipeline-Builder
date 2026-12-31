@@ -56,6 +56,7 @@ from api.schemas import (
 from core.config import settings
 from core.logging_config import configure_logging, get_logger
 from core.store import RunStore
+from core.token_ledger import get_ledger
 
 configure_logging()
 log = get_logger("api")
@@ -301,6 +302,27 @@ def _run_pipeline_sync(pipeline_id: str, csv_path: str, request: PipelineRequest
         RUNS_FAILED.inc()
         log.error("pipeline_crashed", pipeline_id=pipeline_id, error=str(exc))
         _store.update(pipeline_id, _now(), status="failed", error=str(exc))
+    finally:
+        # The ledger's only production read path. Deliberately labelled
+        # cumulative rather than per-run: runs execute concurrently in this
+        # executor and the ledger is process-global, so two overlapping runs
+        # share it. Calling it "this run's spend" would be the kind of
+        # confident wrong number this repo keeps finding. Per-run attribution
+        # would mean threading a ledger through AgentState; it is not there.
+        try:
+            log.info(
+                "token_spend_cumulative",
+                pipeline_id=pipeline_id,
+                scope="process, all runs since boot",
+                totals=get_ledger().totals(),
+                per_node=get_ledger().snapshot(),
+            )
+        except Exception:  # noqa: BLE001,S110 - see below
+            # Swallowed on purpose, and not logged: this IS the logging path.
+            # A failure here must not turn a completed run into a failed one,
+            # and logging the failure of the logger invites the same problem
+            # one level down.
+            pass
 
 
 @app.post("/pipeline/run", tags=["Pipeline"])

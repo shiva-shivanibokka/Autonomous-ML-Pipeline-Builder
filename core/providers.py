@@ -25,6 +25,8 @@ from typing import Any
 from langchain_anthropic import ChatAnthropic
 from langchain_openai import ChatOpenAI
 
+from core.token_ledger import get_ledger
+
 # ── Provider model catalogue ───────────────────────────────────────────────────
 PROVIDER_MODELS: dict[str, list[str]] = {
     "anthropic": [
@@ -60,6 +62,48 @@ CODEGEN_MODELS: dict[str, str] = {
 _GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 
 
+class _Accounted:
+    """A chat model that records what every call cost, and nothing else.
+
+    A delegating proxy rather than a subclass: the three providers return two
+    different concrete classes, and subclassing both would mean two wrappers
+    to keep in step. Everything except `invoke`/`ainvoke` falls through to the
+    real model untouched.
+
+    Known limit, stated rather than hidden: methods that build a NEW runnable
+    from this one -- `with_structured_output`, `bind_tools`, `|` composition --
+    return the inner model's object, so calls made through them are not
+    accounted. Nothing in this repo uses them today (every agent calls
+    `.invoke` directly, and structured output is parsed by
+    `core.llm_utils.parse_structured_output`), and `tests/test_token_ledger.py`
+    pins that fact so the limit cannot go stale silently.
+    """
+
+    def __init__(self, inner: Any, model_name: str) -> None:
+        self._inner = inner
+        self._model_name = model_name
+
+    def invoke(self, *args: Any, **kwargs: Any) -> Any:
+        reply = self._inner.invoke(*args, **kwargs)
+        get_ledger().record(getattr(reply, "usage_metadata", None), self._model_name)
+        return reply
+
+    async def ainvoke(self, *args: Any, **kwargs: Any) -> Any:
+        reply = await self._inner.ainvoke(*args, **kwargs)
+        get_ledger().record(getattr(reply, "usage_metadata", None), self._model_name)
+        return reply
+
+    def __getattr__(self, name: str) -> Any:
+        # Only reached for names not on the proxy itself. Guarded so that a
+        # missing _inner raises AttributeError rather than recursing forever.
+        if name == "_inner":
+            raise AttributeError(name)
+        return getattr(self._inner, name)
+
+    def __repr__(self) -> str:
+        return f"_Accounted({self._inner!r})"
+
+
 # Anthropic models that reject `temperature` outright. The Claude 5 family
 # dropped sampling controls; 4.x and earlier still take them.
 _NO_TEMPERATURE = re.compile(r"^claude-[a-z]+-5(?:$|-)")
@@ -76,7 +120,7 @@ def get_llm(
     temperature: float = 0.0,
     max_tokens: int = 4096,
     **kwargs: Any,
-) -> ChatAnthropic | ChatOpenAI:
+) -> "_Accounted":
     """
     Return a LangChain chat model for the given provider.
 
@@ -89,7 +133,9 @@ def get_llm(
         **kwargs:    Additional kwargs forwarded to the model constructor.
 
     Returns:
-        A LangChain BaseChatModel instance ready for .invoke() / .ainvoke().
+        A LangChain chat model wrapped in `_Accounted`, so every call it
+        makes is recorded in `core.token_ledger`. It is drop-in: everything
+        other than invoke/ainvoke falls through to the real model.
 
     Raises:
         ValueError: If provider is not recognised.
@@ -108,30 +154,39 @@ def get_llm(
         # rather than everywhere.
         if not _rejects_temperature(model):
             anthropic_kwargs["temperature"] = temperature
-        return ChatAnthropic(
-            api_key=api_key,  # type: ignore[arg-type]
-            model=model,
-            max_tokens=max_tokens,
-            **anthropic_kwargs,
+        return _Accounted(
+            ChatAnthropic(
+                api_key=api_key,  # type: ignore[arg-type]
+                model=model,
+                max_tokens=max_tokens,
+                **anthropic_kwargs,
+            ),
+            model,
         )
 
     if provider == "openai":
-        return ChatOpenAI(
-            api_key=api_key,  # type: ignore[arg-type]
-            model=model,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            **kwargs,
+        return _Accounted(
+            ChatOpenAI(
+                api_key=api_key,  # type: ignore[arg-type]
+                model=model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                **kwargs,
+            ),
+            model,
         )
 
     if provider == "groq":
-        return ChatOpenAI(
-            api_key=api_key,  # type: ignore[arg-type]
-            base_url=_GROQ_BASE_URL,
-            model=model,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            **kwargs,
+        return _Accounted(
+            ChatOpenAI(
+                api_key=api_key,  # type: ignore[arg-type]
+                base_url=_GROQ_BASE_URL,
+                model=model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                **kwargs,
+            ),
+            model,
         )
 
     raise ValueError(
@@ -145,7 +200,7 @@ def get_codegen_llm(
     api_key: str,
     temperature: float = 0.1,
     max_tokens: int = 8192,
-) -> ChatAnthropic | ChatOpenAI:
+) -> "_Accounted":
     """
     Return a cost-efficient LLM for high-volume code generation sub-agents.
 

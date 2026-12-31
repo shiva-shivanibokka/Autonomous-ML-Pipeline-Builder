@@ -13,6 +13,8 @@ console on top.
 - `knowledge/` — the retrieval corpus, one topic per `.md` file
 - `eval_sop/` — the measured evaluation. Its write-up is `RESULTS.md`, at the repo root
 - `web/` — the Next.js console
+- `mcp_server/server.py` — a read-only stdio MCP server over the run history
+- `core/token_ledger.py` — per-node token accounting, wrapped around `providers.py`
 - `docs/adr/` — the two decisions worth writing down
 
 ## The one rule that must never break
@@ -98,7 +100,7 @@ reads an API key directly and arguably should not.
 ## Commands
 
 ```
-pytest -q                          # 116 tests: 115 pass, 1 skips without the E2B extra
+pytest -q                          # 152 tests: 151 pass, 1 skips without the E2B extra
 ruff check .                       # lint
 uvicorn api.main:app --reload --port 8000
 docker compose up --build          # whole stack: mlflow, api, web
@@ -138,6 +140,98 @@ Both are stated in the README and measured in `RESULTS.md`, on purpose.
 The second is deferred for a reason: label-encoding every target changes every
 `sys_fixed` number in `RESULTS.md` and needs a full re-run. Fix it as its own
 piece of work, with the re-run, not as a drive-by.
+
+## Where the tokens go
+
+`core/token_ledger.py` records what each graph node spent. Accounting is
+wrapped around the two factories in `core/providers.py`, not added to the seven
+agents, so an agent cannot forget to account for a **chat** call and a new
+agent is measured by the line that creates its model. The node name comes from
+a ContextVar that `pipeline/graph.py` sets as it enters each node — the agents
+do not know their own names and do not need to.
+
+**What it does not see.** An earlier version of this section said "an agent
+cannot forget to account", full stop. That was true only of calls routed
+through `get_llm()`. `core/rag/retriever.py` builds its own OpenAI client and
+pays for embeddings the ledger never sees. The proxy also overrides only
+`invoke`/`ainvoke`, so anything built from the model — `with_structured_output`,
+`bind_tools`, `.pipe()` — would escape it. Nothing does that today.
+`tests/test_token_ledger.py::KNOWN_UNACCOUNTED` is the list of accepted
+exceptions, with a reason each, and the test beside it fails on a new one. If
+you add to that list, edit this paragraph too: it must not claim more coverage
+than the list allows.
+
+**Where to read it.** `api/main.py` logs `token_spend_cumulative` at the end of
+every run, and the MCP server exposes `get_token_spend`. Both are labelled
+cumulative, and that word is load-bearing: `_LEDGER` is process-global, runs
+execute concurrently in a thread pool, and nothing resets it between them, so
+two overlapping runs share the totals. Per-run attribution would mean carrying
+a ledger through `AgentState`; it is not there. `reset_ledger()` is for tests —
+in the server there is no safe moment to call it. Note also that the MCP server
+is a separate process that makes no LLM calls, so its `get_token_spend` reports
+that process, which is usually empty; the tool says so itself.
+
+**An unmeasured call is not a free call.** When a provider returns no
+`usage_metadata`, the call is counted under `calls_without_usage` and the token
+figures read `None`, never `0`. A zero would average into the totals as though
+it had been measured. The same rule covers cache tokens: OpenAI and Groq report
+no cache detail, so a 0% cache rate there would be an artefact of the provider
+rather than a fact about the prompt, and it reads `None` instead.
+
+Two caveats are load-bearing and both are pinned by tests rather than left as
+comments:
+
+- ContextVars do not cross into a plain thread, and `loop.run_in_executor`
+  does not copy context. An LLM call added inside `model_trainer`'s fan-out
+  would land in `unattributed`. `model_trainer` makes no LLM calls today, and
+  `test_model_trainer_still_makes_no_llm_calls` is what makes that stop being
+  true out loud.
+- `with_structured_output`, `bind_tools` and `|` composition return the inner
+  model, so calls through them are not accounted. Nothing uses them, and
+  `test_nothing_builds_a_runnable_that_would_escape_accounting` keeps it that
+  way.
+
+## The MCP server, and the tool that is not in it
+
+`mcp_server/server.py` is a hand-rolled stdio JSON-RPC server — no SDK, because
+the protocol is ~150 lines and this repo already carries five frameworks. Five
+tools, all read-only: `list_runs`, `get_run_status`, `get_run_result`,
+`get_token_spend`, `get_leakage_report`.
+
+**There is no `start_pipeline` tool, on purpose.** Starting a run trains models,
+calls paid APIs and takes minutes. A tool call that bills the user is one that
+should have asked a human first, and MCP gives the server no way to ask; a call
+that returns after several minutes reads as a hang; and an agent retrying a
+timed-out call would start a second paid run. Starting stays on the HTTP API,
+where a person is pressing the button. `test_no_tool_starts_a_paid_run` fails if
+that changes without the reasoning changing.
+
+`get_run_result` always returns `selection_basis` and spells out what it means,
+because "model X won" is the same sentence whether the winner was chosen on
+cross-validation or on the test split. A caller should not have to know to ask.
+
+## When the context is about to be compacted
+
+`.claude/hooks/survive-compaction.py` writes the summary instructions. It does
+not restate the leakage rule or the layout — this file is re-read from disk
+afterwards, so repeating it buys nothing. It spends the one lever on what gets
+lost instead: which claims were run versus read, **which carve-out on the
+leakage rule was in play**, any `.fit(` added and whether it has a reason on
+record, and whether `selection_basis` was read before a winner was named.
+
+The carve-outs are the reason it exists. The rule compresses to one line and
+its three exceptions compress to nothing, which is exactly how an earlier draft
+of this file came to overstate the claim.
+
+## Working with the harness itself
+
+`docs/working-with-ai-tools.md` records what the harness caught on this repo and
+what it got wrong — a stale test count its own guard caught, a regex guard that
+passed when it should have failed, and a ContextVar assumption that had to be
+measured. The working rule that came out of it: **the harness proposes, the
+interpreter decides.** Any claim about behaviour is executed before it is
+written down, and anything encoding a rule gets a known-bad input before it is
+trusted.
 
 ## Git
 

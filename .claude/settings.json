@@ -13,6 +13,36 @@
           }
         ]
       }
+    ],
+    "PreCompact": [
+      {
+        "matcher": "manual",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python",
+            "args": [
+              "${CLAUDE_PROJECT_DIR}/.claude/hooks/survive-compaction.py"
+            ],
+            "statusMessage": "Aiming the compaction summary",
+            "timeout": 15
+          }
+        ]
+      },
+      {
+        "matcher": "auto",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python",
+            "args": [
+              "${CLAUDE_PROJECT_DIR}/.claude/hooks/survive-compaction.py"
+            ],
+            "statusMessage": "Aiming the compaction summary",
+            "timeout": 15
+          }
+        ]
+      }
     ]
   }
 }
