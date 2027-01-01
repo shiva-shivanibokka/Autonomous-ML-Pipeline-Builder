@@ -27,7 +27,7 @@ Two things to know before starting:
 git diff HEAD -- agents/ pipeline/ core/
 ```
 
-The rule is broken by one-line changes that leave all 158 tests green, so read
+The rule is broken by one-line changes that leave all 161 tests green, so read
 the change before running anything. If the diff is empty, nothing below can
 have regressed — go straight to step 5 if the question is about a generated
 artifact.

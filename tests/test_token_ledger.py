@@ -494,8 +494,8 @@ def test_the_attribution_wrapper_actually_attributes():
     So the behaviour is driven here: inside the wrapper, and only inside it,
     `current_node()` is the node's own name.
     """
-    from pipeline.graph import _attributed
     from core.token_ledger import current_node
+    from pipeline.graph import _attributed
 
     seen: list[str] = []
     wrapped = _attributed("evaluator", lambda state: seen.append(current_node()))

@@ -25,41 +25,68 @@ claim this project rests on. In practice: every candidate model goes in as
 cross-validated before the final fit, so the preprocessor is re-fit inside each
 fold. Call `.fit()` on the full `X` anywhere and the claim is gone — quietly,
 with every test still green. Right now exactly one estimator is fitted on data
-in product code, `model_trainer.py:311`. The only other fits are a
-`LabelEncoder` on the target (`:476` — a relabelling, not a statistic) and the
+in product code, `model_trainer.py:584`. The only other fits are a
+`LabelEncoder` on the target (`:743` — a relabelling, not a statistic) and the
 TF-IDF index over `knowledge/` (`retriever.py:103`). Keep that list short.
 
-**Three things this rule does not cover.** Say so plainly rather than letting
+**Four things this rule does not cover.** Say so plainly rather than letting
 the sentence above stand alone — an earlier draft of this file did, and it was
 overstating.
 
 1. It cannot catch a leaky feature the Feature Engineer invented, and nothing
    checks for one at run time (defect 1 below).
 2. `scale_pos` — the class-imbalance weight handed to every model — is computed
-   from the **whole** label column before the split (`model_trainer.py:482-487`,
-   split at `:454`). `RESULTS.md` lists this under test-set-dependent choices.
+   from the **whole** label column before the split (`model_trainer.py:749-754`,
+   split at `:829`). `RESULTS.md` lists this under test-set-dependent choices.
 3. Above 50,000 training rows CV is skipped and `cv_mean` is **`None`**, with
-   `cv_metric` set to `"skipped(n>cap)"` (`model_trainer.py:274`). This file
+   `cv_metric` set to `"skipped(n>cap)"` (`model_trainer.py:538`). This file
    said "a hard-coded `0.0`" at a line number that is not the one — backwards
    in a way that matters, because `0.0` is a score a model could legitimately
    have and `None` is the absence of one. `_cv_is_valid` treats it as absent,
    which is the behaviour you want; the doc described the bug rather than the
-   code. When no model has a valid CV score the evaluator ranks on the
+   code. The correction then landed on `:274`, which is inside an
+   `LGBMRegressor(...)` constructor — the same mistake, in the bullet whose
+   point is that mistake. Every line reference in this file was re-checked against
+   the current source in the commit that wrote this sentence. They all moved
+   once in that same commit, because `coerce_numeric_text` grew by 130 lines
+   above them — which is the whole reason a line number in prose goes stale.
+   Check one before quoting it; `grep` for the code, not the number. When no model has a valid CV score the
+   evaluator ranks on the
    **holdout** metric as a last resort (`evaluator.py:79-96`), so a large
    dataset picks its winner on the test set. `selection_basis()` reports which
    happened — read it before quoting a winner.
-4. **Columns are routed to numeric or one-hot by dtype alone**
-   (`_build_preprocessor`). Two shapes in this project's own demo dataset break
-   that: a continuous amount stored as text (`TotalCharges` holds blank
-   strings, so it is object dtype) and a unique identifier (`customerID`). Both
-   go to `OneHotEncoder(max_categories=20)`, which keeps 19 values and collapses
-   the rest. Measured on the committed demo model: P(churn) is **identical**
-   for TotalCharges 0.00 through 3000 — a 0.00 point spread. The feature is in
-   the schema, the request model and the OpenAPI spec, and cannot move the
-   answer. The routing is unchanged, because changing it changes every
-   published model; what changed is that `column_routing()` now reports it and
-   `run_model_trainer` writes it into the run log. Read that before quoting a
-   feature as used.
+4. **`_build_preprocessor` routes to numeric or one-hot by dtype, and the
+   trainer now changes the dtype first.** Two shapes in this project's own demo
+   dataset break dtype routing: a continuous amount stored as text
+   (`TotalCharges` holds blank strings, so it is object dtype) and a unique
+   identifier (`customerID`). Both went to `OneHotEncoder(max_categories=20)`,
+   which keeps 19 values and collapses the rest. Measured on the committed demo
+   model: P(churn) is **identical** for TotalCharges 0.00 through 3000 — a 0.00
+   point spread, a feature in the schema, the request model and the OpenAPI
+   spec that cannot move the answer.
+
+   **The routing is changed.** An earlier version of this bullet said it was
+   not, which was wrong the day it was written: `coerce_numeric_text`
+   (`model_trainer.py`, run in `run_model_trainer` before `_build_preprocessor`)
+   moves a column out of the one-hot branch and onto the numeric one. It
+   converts an object column when ≥95% of its non-blank values parse as
+   numbers, it has more than 20 distinct values, no value parses to `inf`, and
+   no value is zero-padded. It deliberately leaves alone: flags and ratings
+   written as digits (20 or fewer levels — one-hot keeps every level, so
+   nothing is lost), columns holding an `inf` token (converting them crashed
+   the fit), and zip codes, account numbers and any other zero-padded code
+   (`"02151"` → `2151.0` loses the zero, and `"007"` and `"7"` merge). It does
+   **not** leave alone years, phone numbers and `YYYYMMDD` dates — those parse
+   as plain numbers and nothing here can tell them from an amount. That is why
+   `column_routing()` names every converted column in the run log: the rule
+   cannot make that call and a person reading the log can. Read the log before
+   quoting a feature as used.
+
+   `feature_schema` is captured **after** the conversion, so the served OpenAPI
+   type matches the branch the column was fitted on. Captured before it, a
+   converted column was advertised as `"string"` and a blank `TotalCharges` —
+   the exact value that made the column object dtype, present for every
+   tenure-0 customer — served a 500 out of `SimpleImputer(strategy="median")`.
 
 ## The hook that watches the rule
 
@@ -117,7 +144,7 @@ reads an API key directly and arguably should not.
 ## Commands
 
 ```
-pytest -q                          # 158 tests: 157 pass, 1 skips without the E2B extra
+pytest -q                          # 161 tests: 160 pass, 1 skips without the E2B extra
 ruff check .                       # lint
 uvicorn api.main:app --reload --port 8000
 docker compose up --build          # whole stack: mlflow, api, web
@@ -150,7 +177,7 @@ Both are stated in the README and measured in `RESULTS.md`, on purpose.
 1. `leakage_warnings` is hard-coded to `[]` (`feature_engineer.py:172`). The
    field a reader takes for a leakage audit is always empty.
 2. XGBoost drops out on any target not coded `0..K−1` — 1/2, or 1/2/3 — because
-   the trainer label-encodes only string targets (`model_trainer.py:475`). The
+   the trainer label-encodes only string targets (`model_trainer.py:742`). The
    failure is logged, but the run's status stays success and it finishes one
    candidate short of its plan.
 
@@ -237,7 +264,7 @@ leakage rule was in play**, any `.fit(` added and whether it has a reason on
 record, and whether `selection_basis` was read before a winner was named.
 
 The carve-outs are the reason it exists. The rule compresses to one line and
-its three exceptions compress to nothing, which is exactly how an earlier draft
+its four exceptions compress to nothing, which is exactly how an earlier draft
 of this file came to overstate the claim.
 
 ## Working with the harness itself

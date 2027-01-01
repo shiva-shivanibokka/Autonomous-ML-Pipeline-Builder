@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 import tracemalloc
+from collections.abc import Iterable
 from datetime import datetime
 from typing import Any
 
@@ -64,7 +66,9 @@ MAX_ONEHOT_CATEGORIES = 20
 IDENTIFIER_DISTINCT_SHARE = 0.9
 
 
-def column_routing(X: pd.DataFrame) -> dict[str, Any]:
+def column_routing(
+    X: pd.DataFrame, converted_from_text: Iterable[str] | None = None
+) -> dict[str, Any]:
     """How every column will be encoded, and where that is not representing it.
 
     `_build_preprocessor` routes by DTYPE ALONE, which is the right default and
@@ -95,6 +99,14 @@ def column_routing(X: pd.DataFrame) -> dict[str, Any]:
     truncated silently, and a run log that lists row counts and metrics said
     nothing about a feature having been flattened out of existence. A default
     is not a measurement; this function measures.
+
+    Call this AFTER `coerce_numeric_text` and pass it that call's converted
+    columns. A converted column is numeric by the time this runs, so it is
+    indistinguishable here from one that arrived numeric -- and the conversion
+    is the thing a reader most needs named, because the routing rule cannot
+    tell a zip code from an amount. `converted_from_text` carries those names
+    and `numeric_text_left_as_categorical` carries the ones that looked numeric
+    and were deliberately not converted, with the reason each.
     """
     numeric = X.select_dtypes(include=[np.number]).columns.tolist()
     categorical = X.select_dtypes(exclude=[np.number]).columns.tolist()
@@ -111,7 +123,10 @@ def column_routing(X: pd.DataFrame) -> dict[str, Any]:
                     "column": col,
                     "distinct": distinct,
                     "kept": MAX_ONEHOT_CATEGORIES - 1,
-                    "rest_collapsed_into": f"{col}_infrequent",
+                    # What sklearn actually calls the bucket. `_infrequent` was
+                    # a guess and names no feature the encoder produces, so
+                    # grepping the fitted model for it found nothing.
+                    "rest_collapsed_into": f"{col}_infrequent_sklearn",
                 }
             )
     return {
@@ -119,12 +134,108 @@ def column_routing(X: pd.DataFrame) -> dict[str, Any]:
         "categorical": categorical,
         "one_hot_truncated": truncated,
         "near_unique_treated_as_categorical": identifiers,
+        "converted_from_text": sorted(str(c) for c in (converted_from_text or [])),
+        "numeric_text_left_as_categorical": _numeric_text_scan(X)[1],
     }
 
 
 #: Share of non-blank values that must parse as numbers before a text column
 #: is treated as a number stored as text.
 NUMERIC_TEXT_PARSE_SHARE = 0.95
+
+#: A stripped value that is a `0` followed by another digit. `"02151"`,
+#: `"000000001"`, `"007"`. The zero carries meaning in the source file and
+#: `float()` throws it away, so such a column is never converted.
+_ZERO_PADDED = re.compile(r"^[+-]?0\d")
+
+
+def _numeric_text_scan(
+    X: pd.DataFrame,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """(columns to convert, columns that look numeric and are left as text).
+
+    One pass, two answers, because the second is the interesting one: a column
+    that reads as a number and is deliberately not treated as one has to say
+    why, or the next reader re-opens the question. The reasons are:
+
+    * `non_finite` -- the parse produced `inf` or `-inf`. `pd.to_numeric`
+      accepts `"inf"`, `"-inf"`, `"Inf"` and `"INFINITY"`. Converting such a
+      column turns a run that worked into a crash: `StandardScaler` raises
+      `ValueError: Input X contains infinity`, and
+      `SimpleImputer(strategy="median")` does not rescue it because `inf` is
+      not `NaN`. Mapping the token to `NaN` instead would discard a value the
+      file actually held, so the column stays categorical and the encoder
+      represents the token as the string it is.
+    * `zero_padded` -- some value is a `0` followed by another digit. A zip
+      code `"02151"` becomes `2151.0`, an account number `"000000001"` becomes
+      `1.0`, and `"007"` and `"7"` become the same value. The padding is part
+      of the identifier; losing it is the one thing this whole routine exists
+      to avoid.
+    * `one_hot_keeps_every_level` -- no more than `MAX_ONEHOT_CATEGORIES`
+      distinct values, so nothing is lost either way. Reported for
+      completeness, not as a problem.
+
+    Years, phone numbers and `20240101`-style dates pass every one of these
+    tests and ARE converted. There is no rule here that can tell a year from an
+    amount, and guessing from the column name would be worse than converting:
+    it would be wrong silently, in both directions. The answer is the run log --
+    `column_routing` names every converted column so a person reading the log
+    sees it and can say so.
+    """
+    convert: dict[str, dict[str, Any]] = {}
+    left_alone: dict[str, dict[str, Any]] = {}
+    for col in X.select_dtypes(exclude=[np.number]).columns:
+        series = X[col]
+        if not pd.api.types.is_object_dtype(series) and not isinstance(
+            series.dtype, pd.StringDtype
+        ):
+            continue
+        text = series.astype("string").str.strip()
+        non_blank = text[(text != "") & text.notna()]
+        if non_blank.empty:
+            continue
+        parsed = pd.to_numeric(non_blank, errors="coerce")
+        share = float(parsed.notna().mean())
+        if share < NUMERIC_TEXT_PARSE_SHARE:
+            continue
+        name = str(col)
+        values = parsed.dropna()
+        non_finite = int((~np.isfinite(np.asarray(values, dtype="float64"))).sum())
+        if non_finite:
+            left_alone[name] = {
+                "reason": "non_finite",
+                "non_finite_values": non_finite,
+                "detail": (
+                    "parses to inf/-inf, which the scaler rejects outright; "
+                    "left as text rather than quietly turned into NaN"
+                ),
+            }
+            continue
+        padded = int(non_blank[non_blank.str.match(_ZERO_PADDED)].shape[0])
+        if padded:
+            left_alone[name] = {
+                "reason": "zero_padded",
+                "zero_padded_values": padded,
+                "detail": (
+                    "leading zeros carry meaning here (zip code, account "
+                    "number, padded code) and float() would drop them"
+                ),
+            }
+            continue
+        distinct = int(values.nunique())
+        if distinct <= MAX_ONEHOT_CATEGORIES:
+            left_alone[name] = {
+                "reason": "one_hot_keeps_every_level",
+                "distinct_values": distinct,
+                "detail": "nothing is lost by encoding it as text",
+            }
+            continue
+        convert[name] = {
+            "parsed_share": round(share, 4),
+            "blank_or_unparseable": int(len(series) - int(parsed.notna().sum())),
+            "distinct_values": distinct,
+        }
+    return convert, left_alone
 
 
 def numeric_looking_text_columns(X: pd.DataFrame) -> dict[str, dict[str, Any]]:
@@ -146,44 +257,27 @@ def numeric_looking_text_columns(X: pd.DataFrame) -> dict[str, dict[str, Any]]:
     spec, and it cannot move the answer.
 
     The test is deliberately conservative, and the line it draws is the one
-    that matters: convert only when one-hot encoding would LOSE information.
-    A column qualifies when at least `NUMERIC_TEXT_PARSE_SHARE` of its
-    non-blank values parse AND it has more than `MAX_ONEHOT_CATEGORIES`
-    distinct values. Below that the encoder keeps every level, so the column is
-    represented faithfully either way and there is nothing to fix -- a flag
-    written as "0"/"1" or a rating written as "1".."5" is left exactly as it
-    was. Above it the encoder keeps 19 and throws the rest away, which for a
-    measurement is not an encoding at all.
+    that matters: convert only when one-hot encoding would LOSE information and
+    converting would not. A column qualifies when at least
+    `NUMERIC_TEXT_PARSE_SHARE` of its non-blank values parse, it has more than
+    `MAX_ONEHOT_CATEGORIES` distinct values, no value parses to `inf`, and no
+    value is zero-padded. Below the distinct threshold the encoder keeps every
+    level, so the column is represented faithfully either way and there is
+    nothing to fix -- a flag written as "0"/"1" or a rating written as "1".."5"
+    is left exactly as it was. Above it the encoder keeps 19 and throws the
+    rest away, which for a measurement is not an encoding at all.
+
+    The last two conditions were missing from the first version of this
+    function and each one of them was a defect it introduced. `inf` crashed the
+    fit; a leading zero silently merged "007" with "7". `_numeric_text_scan` is
+    where they live, with the reasoning, and it also returns the columns it
+    declined so the run log can say so.
 
     Blanks become NaN, which the numeric branch's median imputer then fills:
     the same treatment the Data Analyst asked for and the generated
     `pipeline.py` already performed.
     """
-    out: dict[str, dict[str, Any]] = {}
-    for col in X.select_dtypes(exclude=[np.number]).columns:
-        series = X[col]
-        if not pd.api.types.is_object_dtype(series) and not isinstance(
-            series.dtype, pd.StringDtype
-        ):
-            continue
-        text = series.astype("string").str.strip()
-        non_blank = text[(text != "") & text.notna()]
-        if non_blank.empty:
-            continue
-        parsed = pd.to_numeric(non_blank, errors="coerce")
-        share = float(parsed.notna().mean())
-        if share < NUMERIC_TEXT_PARSE_SHARE:
-            continue
-        distinct = int(parsed.dropna().nunique())
-        if distinct <= MAX_ONEHOT_CATEGORIES:
-            # One-hot keeps every level, so nothing is lost by leaving it.
-            continue
-        out[str(col)] = {
-            "parsed_share": round(share, 4),
-            "blank_or_unparseable": int(len(series) - int(parsed.notna().sum())),
-            "distinct_values": distinct,
-        }
-    return out
+    return _numeric_text_scan(X)[0]
 
 
 def coerce_numeric_text(X: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, dict[str, Any]]]:
@@ -191,7 +285,16 @@ def coerce_numeric_text(X: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, dict[s
 
     Returns a copy. Unparseable values become NaN on purpose -- the numeric
     branch imputes with the median, which is what the column needed in the
-    first place. Nothing is dropped.
+    first place.
+
+    "Nothing is dropped" was claimed here before `_numeric_text_scan` grew its
+    last two conditions, and it was false twice over: `"inf"` parses, so a
+    column holding that token converted and then crashed the fit outright, and
+    `float("02151")` is `2151.0`, so zip codes and padded account numbers lost
+    their leading zeros and `"007"` merged with `"7"`. Those columns are not
+    converted at all now. With them out, the claim holds: every value a
+    converted column holds is either the number it spelled or a blank the
+    median imputer fills.
     """
     found = numeric_looking_text_columns(X)
     if not found:
@@ -635,12 +738,6 @@ def run_model_trainer(state: AgentState) -> dict:
                 f"{', '.join(identifiers)}"
             )
 
-        # Capture the RAW input schema (before any preprocessing) so the served
-        # model knows exactly what columns/types to expect at inference time.
-        feature_schema = [
-            {"name": str(c), "dtype": str(X[c].dtype)} for c in X.columns
-        ]
-
         # Encode target if classification
         if task_type == "classification" and y.dtype == object:
             y = pd.Series(LabelEncoder().fit_transform(y), index=y.index)
@@ -672,13 +769,45 @@ def run_model_trainer(state: AgentState) -> dict:
                 f"been one-hot encoded and its value could not reach the model."
             )
 
+        # Capture the input schema AFTER the conversion above, because the
+        # conversion is part of how the pipeline was fitted. Captured before
+        # it, a converted column was advertised as `object` -> OpenAPI
+        # `"string"`, and the generated endpoint built a frame of strings for a
+        # column whose fitted branch is SimpleImputer(strategy="median"). A
+        # real amount still worked -- sklearn casts "1397.47" -- but a blank,
+        # which is the exact value that made the column object dtype and is
+        # present for every tenure-0 customer, raised `Cannot use median
+        # strategy with non-numeric data` and served a 500.
+        feature_schema = [
+            {"name": str(c), "dtype": str(X[c].dtype)} for c in X.columns
+        ]
+
         preprocessor = _build_preprocessor(X)
 
         # What dtype-based routing is about to do, said out loud. See
         # `column_routing`: this was silent, and a continuous amount stored as
         # text was being flattened into 19 arbitrary string levels with nothing
         # anywhere reporting it.
-        routing = column_routing(X)
+        routing = column_routing(X, converted_from_text=converted)
+        if routing["converted_from_text"]:
+            # Named again, together, because no rule here can tell a year or a
+            # phone number from an amount and a reader can. Converting those is
+            # usually harmless and occasionally wrong; either way it is not
+            # something anyone should have to infer from a dtype.
+            logs.append(
+                f"[{timestamp}] MODEL TRAINER — converted from text to numeric: "
+                f"{', '.join(routing['converted_from_text'])}. These are now on "
+                f"the numeric branch (median impute + scale). Check the list: a "
+                f"year, a phone number or a YYYYMMDD date parses as a number and "
+                f"is treated as one."
+            )
+        for col, info in sorted(routing["numeric_text_left_as_categorical"].items()):
+            if info["reason"] == "one_hot_keeps_every_level":
+                continue
+            logs.append(
+                f"[{timestamp}] MODEL TRAINER — '{col}' reads as numbers but is "
+                f"being left as text ({info['reason']}): {info['detail']}."
+            )
         for item in routing["one_hot_truncated"]:
             logs.append(
                 f"[{timestamp}] MODEL TRAINER — WARNING: '{item['column']}' has "

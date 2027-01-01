@@ -376,9 +376,23 @@ def test_a_number_stored_as_text_is_reported_not_silently_one_hot_encoded():
         "a 50-value column under max_categories=20 has to be reported as "
         f"truncated; got {truncated}"
     )
+    # The collapsed bucket's name is asked of a fitted encoder, not spelled out
+    # here. It was written as `{col}_infrequent` and sklearn calls it
+    # `{col}_infrequent_sklearn`, so the log named a feature that exists
+    # nowhere in the fitted model and grepping for it found nothing.
+    from sklearn.preprocessing import OneHotEncoder
+
+    encoder = OneHotEncoder(
+        handle_unknown="ignore", max_categories=MAX_ONEHOT_CATEGORIES
+    ).fit(df[["TotalCharges"]])
+    real = [n for n in encoder.get_feature_names_out() if "infrequent" in n]
+    assert len(real) == 1, f"expected one collapsed bucket, got {real}"
+
     for item in routing["one_hot_truncated"]:
         assert item["kept"] == MAX_ONEHOT_CATEGORIES - 1
-        assert item["rest_collapsed_into"] == f"{item['column']}_infrequent"
+        if item["column"] == "TotalCharges":
+            assert item["rest_collapsed_into"] == real[0]
+        assert item["rest_collapsed_into"] == f"{item['column']}_infrequent_sklearn"
 
     identifiers = {i["column"] for i in routing["near_unique_treated_as_categorical"]}
     assert "customerID" in identifiers, (
@@ -388,23 +402,68 @@ def test_a_number_stored_as_text_is_reported_not_silently_one_hot_encoded():
     assert "Contract" not in identifiers
 
 
-def test_the_routing_report_reaches_the_run_log():
+def test_the_routing_report_reaches_the_run_log(tmp_path):
     """A report nobody reads is the defect it was written to fix.
 
-    `run_model_trainer` has to append the warnings to `logs`, which is what the
-    UI streams and what `web/public/demo/run.json` recorded. Checked against
-    the source because running the trainer needs a dataset and a provider.
+    This test used to match source text: `"column_routing("`,
+    `"one_hot_truncated"`, `"near_unique"` and `source.count("logs.append") >= 2`.
+    Every one of those survives `logs.append(...)` being changed to
+    `_discarded.append(...)` in both routing loops -- the substrings stay in the
+    source and the trainer has other appends elsewhere -- so the commit's
+    headline behaviour had nothing behind it. It drives the trainer now and
+    reads the `logs` it hands back.
     """
-    import inspect
+    import numpy as np
+    import pandas as pd
 
-    from agents import model_trainer
+    from agents.model_trainer import run_model_trainer
 
-    source = inspect.getsource(model_trainer.run_model_trainer)
-    assert "column_routing(" in source, "the trainer never asks for the routing"
-    assert "one_hot_truncated" in source and "near_unique" in source, (
-        "the trainer asks for the routing and does not report either finding"
+    n = 300
+    rng = np.random.RandomState(0)
+    x1 = rng.normal(size=n)
+    df = pd.DataFrame(
+        {
+            # 30 distinct levels: over max_categories=20, so truncated.
+            "city": [f"city-{i % 30}" for i in range(n)],
+            # 299 distinct of 300 rows: over IDENTIFIER_DISTINCT_SHARE, and NOT
+            # nunique == len, so `_identifier_columns` deliberately spares it
+            # and it reaches the encoder.
+            "ref": [f"ref-{i}" for i in range(n - 1)] + ["ref-0"],
+            "x1": x1,
+            "target": (x1 + rng.normal(scale=0.3, size=n) > 0).astype(int),
+        }
     )
-    assert source.count("logs.append") >= 2
+    csv = tmp_path / "routing.csv"
+    df.to_csv(csv, index=False)
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    state = {
+        "csv_path": str(csv),
+        "provider": "anthropic",
+        "api_key": "dummy",
+        "model_name": "",
+        "output_dir": str(out_dir),
+        "dataset_profile": {"task_type": "classification", "target_column": "target"},
+        "orchestrator_plan": {
+            "primary_metric": "auc",
+            "suggested_models": ["logistic_regression"],
+        },
+        "feature_result": {},
+        "logs": [],
+    }
+    out = run_model_trainer(state)
+    assert not out.get("error"), out.get("error")
+    logs = "\n".join(out["logs"])
+
+    assert "'city' has 30 distinct values and is being ONE-HOT encoded" in logs, (
+        f"the one-hot truncation warning never reached the run log:\n{logs}"
+    )
+    assert "city_infrequent_sklearn" in logs
+    assert "'ref' has 299 distinct values across 300 rows" in logs, (
+        f"the near-unique warning never reached the run log:\n{logs}"
+    )
+    assert "it is an identifier, not a category" in logs
 
 
 def test_a_number_written_as_text_is_converted_not_one_hot_encoded():
@@ -484,3 +543,185 @@ def test_the_trainer_converts_before_it_builds_the_preprocessor():
         "the conversion runs after the preprocessor picks its columns, so it "
         "changes nothing"
     )
+
+
+def test_an_inf_token_leaves_the_column_as_text_instead_of_crashing_the_fit():
+    """The coercion shipped with a crash in it.
+
+    `pd.to_numeric` accepts `"inf"`, `"-inf"`, `"Inf"` and `"INFINITY"`. One
+    such token in an otherwise-numeric text column converted the whole column
+    to float64 with an `inf` in it, and the next `fit` raised
+    `ValueError: Input X contains infinity or a value too large for
+    dtype('float64')` out of `StandardScaler`. A frame that trained fine as
+    text stopped training at all -- the fix for a feature that could not move
+    the answer made a working run fail.
+
+    `SimpleImputer(strategy="median")` does not rescue it: `inf` is not `NaN`.
+    Mapping the token to `NaN` would have, and would also have thrown away a
+    value the source file actually contained. So the column does not qualify
+    for conversion, which leaves the encoder representing the token as the
+    string it is.
+    """
+    import pandas as pd
+
+    from agents.model_trainer import (
+        _build_preprocessor,
+        coerce_numeric_text,
+        numeric_looking_text_columns,
+    )
+
+    for token in ("inf", "-inf", "Inf", "INFINITY"):
+        df = pd.DataFrame(
+            {
+                "amount": [str(i) for i in range(1, 40)] + [token],
+                "keep": ["a"] * 40,
+            }
+        )
+        assert numeric_looking_text_columns(df) == {}, (
+            f"{token!r} parses to a non-finite float; converting the column "
+            "turns a working fit into a ValueError"
+        )
+        out, converted = coerce_numeric_text(df)
+        assert converted == {}
+        assert out["amount"].dtype == object
+
+        # The actual behaviour the bug produced, asserted rather than assumed.
+        _build_preprocessor(out).fit_transform(out)
+
+    # And the reason is on the record where a reader will find it.
+    from agents.model_trainer import column_routing
+
+    df = pd.DataFrame(
+        {"amount": [str(i) for i in range(1, 40)] + ["inf"], "keep": ["a"] * 40}
+    )
+    declined = column_routing(df)["numeric_text_left_as_categorical"]
+    assert declined["amount"]["reason"] == "non_finite", (
+        "a column left as text for a reason that is not written down is the "
+        f"next reader's open question; got {declined}"
+    )
+
+
+def test_a_zero_padded_code_is_not_converted_and_nothing_is_merged():
+    """`float("02151")` is `2151.0`, and the zero was the point.
+
+    None of these columns is all-distinct, so `_identifier_columns` -- which
+    drops only on `nunique == len` -- never saw them, and every one of them
+    converted: a zip code `"02151"` became `2151.0`, a zero-padded account
+    number `"000000001"` became `1.0`. Worse than a changed value, values
+    MERGED: `["001".."029"] + ["7"]*5` is 30 distinct strings and 29 distinct
+    floats, because `"007"` and `"7"` are the same number. The README said
+    "nothing is dropped" while that was happening.
+
+    A value is zero-padded when stripping it leaves a `0` followed by another
+    digit. That one rule covers all of these.
+    """
+    import pandas as pd
+
+    from agents.model_trainer import coerce_numeric_text, column_routing
+
+    zips = [f"{(2151 + i) % 100000:05d}" for i in range(58)]
+    frames = {
+        # 58 distinct over 300 rows -- a realistic zip column, and spared by
+        # `_identifier_columns` because it repeats.
+        "zip": (zips * 6)[:300],
+        "account": [f"{i:09d}" for i in range(1, 77)] * 4,
+    }
+    for name, values in frames.items():
+        df = pd.DataFrame({name: values})
+        out, converted = coerce_numeric_text(df)
+        assert converted == {}, f"{name} must not be converted; got {converted}"
+        assert out[name].dtype == object
+        assert out[name].iloc[0] == values[0], "the padding is part of the value"
+        assert (
+            column_routing(df)["numeric_text_left_as_categorical"][name]["reason"]
+            == "zero_padded"
+        )
+
+    # The merge, stated as a count rather than as a worry.
+    codes = [f"{i:03d}" for i in range(1, 30)] + ["7"] * 5
+    df = pd.DataFrame({"code": codes})
+    assert df["code"].nunique() == 30
+    assert pd.to_numeric(df["code"]).nunique() == 29, (
+        "'007' and '7' are one float; converting this column loses a level"
+    )
+    out, converted = coerce_numeric_text(df)
+    assert converted == {}
+    assert out["code"].nunique() == 30, "nothing is dropped and nothing is merged"
+
+
+def test_the_served_schema_reports_the_dtype_the_pipeline_was_fitted_with(tmp_path):
+    """The schema was captured before the conversion, so it advertised a lie.
+
+    `feature_schema` becomes the endpoint's request model and the OpenAPI spec.
+    Captured before `coerce_numeric_text`, a converted column was published as
+    `object` -> `"string"`, while the fitted branch for it is
+    `SimpleImputer(strategy="median")` + `StandardScaler`. A real amount still
+    worked, because sklearn casts `"1397.47"`. A blank did not:
+
+        Cannot use median strategy with non-numeric data: could not convert
+        string to float: ' '
+
+    and the blank is the exact value that made the column object dtype in the
+    first place -- it is there for every tenure-0 customer in the demo dataset.
+    So the first request from the population the fix was written for served a
+    500.
+    """
+    import joblib
+    import numpy as np
+    import pandas as pd
+
+    from agents.model_trainer import run_model_trainer
+
+    n = 300
+    rng = np.random.RandomState(1)
+    amounts = [f"{100.0 + i * 3:.2f}" for i in range(n - 2)]
+    df = pd.DataFrame(
+        {
+            # Floats as text, blank where tenure is 0, and one repeat so the
+            # column is not all-distinct (which would have it dropped as an
+            # identifier instead).
+            "TotalCharges": amounts + [" ", amounts[0]],
+            "Contract": ["Month-to-month", "Two year"] * (n // 2),
+            "tenure": list(range(n)),
+            "Churn": rng.choice(["No", "Yes"], size=n).tolist(),
+        }
+    )
+    csv = tmp_path / "churn.csv"
+    df.to_csv(csv, index=False)
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    state = {
+        "csv_path": str(csv),
+        "provider": "anthropic",
+        "api_key": "dummy",
+        "model_name": "",
+        "output_dir": str(out_dir),
+        "dataset_profile": {"task_type": "classification", "target_column": "Churn"},
+        "orchestrator_plan": {
+            "primary_metric": "auc",
+            "suggested_models": ["logistic_regression"],
+        },
+        "feature_result": {},
+        "logs": [],
+    }
+    out = run_model_trainer(state)
+    assert not out.get("error"), out.get("error")
+
+    schema = {c["name"]: c["dtype"] for c in out["feature_schema"]}
+    assert schema["TotalCharges"] == "float64", (
+        "the schema still advertises the dtype the column had before the "
+        f"trainer converted it: {schema}"
+    )
+    assert schema["Contract"] == "object", "a real text column is unaffected"
+
+    # And the schema matches what the fitted pipeline will actually accept.
+    pipe = out["model_results"]["logistic_regression"]["model_object"]
+    path = tmp_path / "model.pkl"
+    joblib.dump(pipe, path)
+    served = joblib.load(path)
+    for value in (1397.47, float("nan")):
+        row = pd.DataFrame(
+            [{"TotalCharges": value, "Contract": "Two year", "tenure": 5}]
+        )
+        assert 0.0 <= float(served.predict_proba(row)[0][1]) <= 1.0
