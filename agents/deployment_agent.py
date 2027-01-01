@@ -40,6 +40,18 @@ FASTAPI_PROMPT = build_system_prompt(
         "  7. Prometheus counter for prediction count (prometheus_client)\n"
         "  8. Structured logging with timestamp, input hash, prediction, latency\n"
         "  9. if __name__ == '__main__': uvicorn.run(...) at the bottom\n\n"
+        "CRITICAL -- do not convert or coerce any feature value. The model in "
+        "model.pkl is a fitted sklearn Pipeline whose first step is a "
+        "ColumnTransformer that routed each column by the dtype it had AT "
+        "TRAINING TIME. Build the DataFrame from the request fields exactly as "
+        "they arrive, with the types given below, and let the pipeline do every "
+        "conversion, imputation and encoding. A column typed `str` here was "
+        "one-hot encoded as text, not treated as a number: casting it to float "
+        "before calling predict hands the encoder a value it has never seen, "
+        "which silently becomes the 'infrequent' bucket. Do not supply a "
+        "fallback value for a field that fails to parse -- reject the request "
+        "with a 422 instead. A wrong number is indistinguishable from a right "
+        "one once it is in the frame.\n\n"
         "Output ONLY the Python code. No explanation, no fences."
     ),
     json_output=False,
@@ -242,8 +254,11 @@ def run_deployment_agent(state: AgentState) -> dict:
             f"Generate a FastAPI inference endpoint for this model:\n\n"
             f"Model: {winner} ({task_type})\n"
             f"Target column: '{target_col}'\n"
-            f"Input features: {feature_type_list}\n"
+            f"Input features, with the dtype each had when the pipeline was "
+            f"fitted: {feature_type_list}\n"
             f"Model is loaded from: model.pkl (joblib)\n\n"
+            f"Pass these through to the model unchanged. Any conversion the "
+            f"model needs is already inside the pipeline.\n\n"
             f"Write the complete fastapi_endpoint.py."
         )
 

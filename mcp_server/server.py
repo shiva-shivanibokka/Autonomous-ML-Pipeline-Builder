@@ -208,12 +208,26 @@ def _get_leakage_report() -> dict:
             continue
         for path in sorted(base.rglob("*.py")):
             for key, lines in scanner.fits_in(path, REPO, unreadable).items():
-                found.setdefault(key, []).extend(
-                    lines if isinstance(lines, list) else [lines]
-                )
+                found.setdefault(key, []).extend(lines)
 
     unexplained = sorted(k for k in found if k not in allowed)
     stale = sorted(k for k in allowed if k not in found)
+
+    # The hook's own predicate, imported rather than re-derived. This tool had
+    # every line number in its payload and never compared their length, so it
+    # reported a clean bill on a second fit added inside a blessed scope --
+    # which is the exact case the hook refuses the edit for. An agent asking
+    # this tool got "nothing to see" about something it had just been blocked
+    # on, and nothing reconciled the two answers.
+    if not hasattr(scanner, "multi_site_blessed"):
+        return {
+            "error": (
+                "the fit scanner has no multi_site_blessed(); this tool will "
+                "not answer about leakage with half the hook's rule"
+            ),
+            "note": "Restore it in .claude/hooks/new-fits-need-a-reason.py.",
+        }
+    multi = scanner.multi_site_blessed(found, allowed)
 
     return {
         "fits_in_product_code": len(found),
@@ -222,6 +236,10 @@ def _get_leakage_report() -> dict:
             for k, v in sorted(found.items())
         ],
         "without_a_reason_on_record": unexplained,
+        "blessed_but_now_more_than_one_call_site": [
+            {"key": k, "lines": v, "reason_written_about_one_fit": allowed.get(k)}
+            for k, v in sorted(multi.items())
+        ],
         "listed_but_no_longer_in_the_code": stale,
         "unreadable_files": unreadable,
         "folders_scanned": list(scanner.WATCHED),
@@ -229,7 +247,10 @@ def _get_leakage_report() -> dict:
             "A fit with no reason on record is not proof of a leak, and a reason "
             "on record is not proof there is none. Read it against ADR 0002. "
             "Keys match known-fits.json exactly, so the two sets can be compared "
-            "rather than counted."
+            "rather than counted. blessed_but_now_more_than_one_call_site is the "
+            "same rule the PostToolUse hook blocks on, imported from it: a "
+            "non-empty list there means an edit would be refused, so this tool "
+            "and that hook cannot disagree."
         ),
     }
 
@@ -359,7 +380,24 @@ def _call_tool(params: dict) -> dict:
             ],
             "isError": True,
         }
-    args = params.get("arguments") or {}
+    # `or {}` rather than a None check turned an EMPTY wrong type into an
+    # empty right one: `"arguments": []` is falsy, so it became `{}` and the
+    # tool ran as if no arguments had been sent. A wrong type is worth saying
+    # out loud whether or not it happens to be empty.
+    args = params.get("arguments")
+    if args is None:
+        args = {}
+    if not isinstance(args, dict):
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": f"Bad arguments for {name}: expected an object, got "
+                    f"{type(args).__name__}.",
+                }
+            ],
+            "isError": True,
+        }
     handler: Callable[..., dict] = spec["handler"]
     try:
         payload = handler(**args)
@@ -392,7 +430,9 @@ def handle(request: dict) -> dict | None:
     """
     method = request.get("method")
     request_id = request.get("id")
-    params = request.get("params") or {}
+    params = request.get("params")
+    if params is None:
+        params = {}
 
     if request_id is None:
         # A notification. Nothing to reply to, and nothing is dispatched: the
@@ -413,6 +453,18 @@ def handle(request: dict) -> dict | None:
     if method == "tools/list":
         return _result(request_id, _tool_list())
     if method == "tools/call":
+        # JSON-RPC allows `params` to be an ARRAY. This read it as an object
+        # unconditionally, so `"params": []` raised AttributeError out of
+        # `handle`, out of the read loop, and killed the process: the next
+        # `ping` on the same stdin got no reply at all, and a client waiting
+        # on it waits forever. Measured -- exit 1, zero replies after.
+        if not isinstance(params, dict):
+            return _error(
+                request_id,
+                -32602,
+                f"Invalid params: tools/call takes an object, got "
+                f"{type(params).__name__}",
+            )
         return _result(request_id, _call_tool(params))
     if method == "ping":
         return _result(request_id, {})
@@ -434,7 +486,18 @@ def main() -> int:
         if not isinstance(request, dict):
             print(json.dumps(_error(None, -32600, "Invalid Request")), flush=True)
             continue
-        reply = handle(request)
+        try:
+            reply = handle(request)
+        except Exception as exc:  # noqa: BLE001
+            # A tool must not kill the server, and neither must the dispatcher.
+            # `_call_tool` already had this guard; `handle` did not, so a
+            # malformed frame that got past the shape checks took the whole
+            # process down and every later request on this stdin with it.
+            # Failing one request is recoverable; failing silently forever is
+            # not.
+            reply = _error(
+                request.get("id"), -32603, f"Internal error: {type(exc).__name__}: {exc}"
+            )
         if reply is not None:
             print(json.dumps(reply, default=str), flush=True)
     return 0

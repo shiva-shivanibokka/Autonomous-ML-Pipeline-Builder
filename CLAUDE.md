@@ -38,11 +38,28 @@ overstating.
 2. `scale_pos` — the class-imbalance weight handed to every model — is computed
    from the **whole** label column before the split (`model_trainer.py:482-487`,
    split at `:454`). `RESULTS.md` lists this under test-set-dependent choices.
-3. Above 50,000 training rows CV is skipped and `cv_mean` is a hard-coded `0.0`
-   (`model_trainer.py:264`). When no model has a valid CV score the evaluator
-   ranks on the **holdout** metric instead (`evaluator.py:88-96`), so a large
+3. Above 50,000 training rows CV is skipped and `cv_mean` is **`None`**, with
+   `cv_metric` set to `"skipped(n>cap)"` (`model_trainer.py:274`). This file
+   said "a hard-coded `0.0`" at a line number that is not the one — backwards
+   in a way that matters, because `0.0` is a score a model could legitimately
+   have and `None` is the absence of one. `_cv_is_valid` treats it as absent,
+   which is the behaviour you want; the doc described the bug rather than the
+   code. When no model has a valid CV score the evaluator ranks on the
+   **holdout** metric as a last resort (`evaluator.py:79-96`), so a large
    dataset picks its winner on the test set. `selection_basis()` reports which
    happened — read it before quoting a winner.
+4. **Columns are routed to numeric or one-hot by dtype alone**
+   (`_build_preprocessor`). Two shapes in this project's own demo dataset break
+   that: a continuous amount stored as text (`TotalCharges` holds blank
+   strings, so it is object dtype) and a unique identifier (`customerID`). Both
+   go to `OneHotEncoder(max_categories=20)`, which keeps 19 values and collapses
+   the rest. Measured on the committed demo model: P(churn) is **identical**
+   for TotalCharges 0.00 through 3000 — a 0.00 point spread. The feature is in
+   the schema, the request model and the OpenAPI spec, and cannot move the
+   answer. The routing is unchanged, because changing it changes every
+   published model; what changed is that `column_routing()` now reports it and
+   `run_model_trainer` writes it into the run log. Read that before quoting a
+   feature as used.
 
 ## The hook that watches the rule
 
@@ -100,7 +117,7 @@ reads an API key directly and arguably should not.
 ## Commands
 
 ```
-pytest -q                          # 152 tests: 151 pass, 1 skips without the E2B extra
+pytest -q                          # 158 tests: 157 pass, 1 skips without the E2B extra
 ruff check .                       # lint
 uvicorn api.main:app --reload --port 8000
 docker compose up --build          # whole stack: mlflow, api, web

@@ -13,7 +13,7 @@
 > ### Recruiter TL;DR
 > - **What it is:** a full-stack AI system that turns a raw CSV + a plain-English goal into a trained, SHAP-explained, deployment-ready ML model — built end to end by a 7-agent LangGraph crew, with a Next.js console that streams every agent's work in real time.
 > - **Hardest problem solved:** enforcing train/test **data leakage** discipline where it can be enforced (preprocessing is a scikit-learn `Pipeline` fit on the training fold only) *and* shipping a **runnable** artifact — the full pipeline serializes to `model.pkl`, so the generated FastAPI service predicts on raw input with zero training/serving skew.
-> - **Production concerns are addressed, not gestured at:** 152 automated tests (CI-green), structured JSON logging + Prometheus metrics, security hardening (no arbitrary file reads, sandboxed code execution, keys never stored), a Docker image built on every push, and a Cloud Run + Vercel deployment path with a documented runbook.
+> - **Production concerns are addressed, not gestured at:** 158 automated tests (CI-green), structured JSON logging + Prometheus metrics, security hardening (no arbitrary file reads, sandboxed code execution, keys never stored), a Docker image built on every push, and a Cloud Run + Vercel deployment path with a documented runbook.
 
 A LangGraph crew of seven agents plans the approach, profiles the data, engineers leakage-safe features, trains and cross-validates several models in parallel, explains the winner with SHAP, and emits a runnable FastAPI + Docker inference bundle. A Next.js console streams every agent's work in real time.
 
@@ -161,6 +161,37 @@ flowchart LR
 >   is narrow on purpose — non-numeric and every value distinct — because
 >   dropping an all-distinct *numeric* column would throw away a continuous
 >   measurement.
+>
+> A **third defect** was found in the same bundle by a later whole-repo pass,
+> and it was hiding behind the fix above. That rule spares a near-unique column
+> rather than drop it, and its own docstring names `TotalCharges` as the
+> example. The reasoning is right. The conclusion was incomplete: **sparing it
+> meant one-hot encoding it.** `TotalCharges` is object dtype because it holds
+> blank strings, so dtype-based routing sent a continuous amount to
+> `OneHotEncoder(max_categories=20)`, which keeps 19 exact strings and
+> collapses everything else into `TotalCharges_infrequent`.
+>
+> Measured on the committed `model.pkl`: **P(churn) is identical for
+> TotalCharges 0.00, 100, 500, 1000, 1397.47, 2000 and 3000 — a 0.00 point
+> spread.** The feature is in `feature_schema.json`, in the endpoint's request
+> model and in the OpenAPI spec, and it cannot move the answer. The run's own
+> Data Analyst had said what to do ("coerce errors to NaN then impute") and the
+> generated `pipeline.py` did it; the trainer did not, and the trainer is what
+> fits the model that ships.
+>
+> Fixed in the trainer: `coerce_numeric_text` converts an object column when at
+> least 95% of its non-blank values parse as numbers **and** it has more than
+> 20 distinct values. That second condition is the point — below it the encoder
+> keeps every level, so a flag written as `"0"`/`"1"` or a rating written as
+> `"1".."5"` is represented faithfully either way and is left alone. Nothing is
+> dropped; blanks become `NaN` and the median imputer fills them, which is
+> exactly what the Data Analyst asked for.
+>
+> And the reason it survived three reviews: **it was invisible.** The run log
+> listed row counts, metrics and timings, and said nothing about a feature
+> having been flattened out of existence. `column_routing()` now writes both
+> findings — one-hot truncation and near-unique columns — into the run log
+> before any model is fitted. The recorded demo is left as recorded.
 
 A **self-correction loop** wraps sandboxed execution: when generated code fails, the traceback is fed back to the LLM to fix it (up to 3 attempts).
 
@@ -180,7 +211,7 @@ Real capabilities exercised in this repo (mapped to how they're usually named), 
 | **Application security** | Server-issued upload IDs (no arbitrary file read), sandboxed execution, no stored keys, CORS allowlist, fail-loud prod boot |
 | **Containerization & CI/CD** | Non-root Dockerfile built in CI, GitHub Actions (lint + test + image build + frontend build) |
 | **Cloud-native deployment (GCP Cloud Run · Vercel)** | Deploy script + runbook (`deploy/`) — configured, not yet live |
-| **Automated testing** | 152 pytest tests incl. security, ML-correctness, RAG-quality, and regression checks (`tests/`) |
+| **Automated testing** | 158 pytest tests incl. security, ML-correctness, RAG-quality, and regression checks (`tests/`) |
 | **Frontend engineering** | Next.js (App Router) + TypeScript console with live streaming (`web/`) |
 
 ## Tech stack
@@ -277,7 +308,7 @@ curl -O http://localhost:8000/pipeline/<pipeline_id>/artifacts/model.pkl
 
 ```bash
 pip install -r requirements-dev.txt
-ALLOW_LOCAL_EXEC=true pytest -q          # 152 tests (1 skips without the E2B extra)
+ALLOW_LOCAL_EXEC=true pytest -q          # 158 tests (1 skips without the E2B extra)
 ruff check .                             # lint
 ```
 

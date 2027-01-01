@@ -480,3 +480,68 @@ def test_every_graph_node_is_wrapped_for_attribution():
     assert len(lines) == 7, f"expected 7 nodes, found {len(lines)}"
     bare = [ln for ln in lines if "_attributed(" not in ln]
     assert not bare, f"these nodes are not wrapped for attribution: {bare}"
+
+
+def test_the_attribution_wrapper_actually_attributes():
+    """`test_every_graph_node_is_wrapped_for_attribution` reads source text.
+
+    It asserts that each `add_node(` line mentions `_attributed(`. That is the
+    call SITE. It says nothing about the wrapper doing anything: gut
+    `_attributed`'s body to `return fn` and every `add_node` line still reads
+    the same, the text check still passes, and every LLM call in the run lands
+    in the unattributed bucket with nothing anywhere complaining.
+
+    So the behaviour is driven here: inside the wrapper, and only inside it,
+    `current_node()` is the node's own name.
+    """
+    from pipeline.graph import _attributed
+    from core.token_ledger import current_node
+
+    seen: list[str] = []
+    wrapped = _attributed("evaluator", lambda state: seen.append(current_node()))
+
+    outside_before = current_node()
+    wrapped({})
+    outside_after = current_node()
+
+    assert seen == ["evaluator"], (
+        f"the wrapper did not attribute the call; current_node() was {seen!r} "
+        "inside it. Every node is wrapped and none of them is attributed."
+    )
+    assert outside_after == outside_before, (
+        "the wrapper leaked its node name past its own block; a later call "
+        "would be filed under the wrong agent"
+    )
+
+
+def test_a_measured_field_is_not_dropped_from_the_run_total():
+    """Every per-node numeric field has to appear in `totals()`.
+
+    `cache_write_tokens` was measured, reported per node, and silently absent
+    from the run total -- so a run's cache looked free, because reads were
+    summed and writes were not. Checked against the per-node dict rather than a
+    hand-written list, so the next field added is covered by arriving.
+    """
+    ledger = Ledger()
+    with attribute_to("orchestrator"):
+        ledger.record(
+            {
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "total_tokens": 120,
+                "input_token_details": {"cache_read": 7, "cache_creation": 9},
+            }
+        )
+
+    rows = ledger.snapshot()
+    per_node = rows["orchestrator"]
+    totals = ledger.totals()
+
+    token_fields = {k for k in per_node if k.endswith("_tokens")}
+    missing = sorted(f for f in token_fields if f not in totals)
+    assert not missing, (
+        f"{missing} are measured per node and never summed into the run total. "
+        "A measurement taken and then discarded is worse than one never taken."
+    )
+    assert totals["cache_write_tokens"] == 9
+    assert totals["cache_read_tokens"] == 7

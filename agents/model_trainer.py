@@ -55,6 +55,158 @@ logger = logging.getLogger(__name__)
 _CV_ROW_CAP = 50_000
 
 
+#: `OneHotEncoder(max_categories=...)`. Named because the routing report below
+#: has to compare against the same number the encoder is given.
+MAX_ONEHOT_CATEGORIES = 20
+
+#: Above this share of distinct values a column is an identifier, not a
+#: category. `customerID` in the demo dataset is 1.0.
+IDENTIFIER_DISTINCT_SHARE = 0.9
+
+
+def column_routing(X: pd.DataFrame) -> dict[str, Any]:
+    """How every column will be encoded, and where that is not representing it.
+
+    `_build_preprocessor` routes by DTYPE ALONE, which is the right default and
+    silently wrong for two shapes this project's own demo dataset contains:
+
+    * **A continuous amount stored as text.** `TotalCharges` arrives as object
+      dtype because it holds blank strings, so it goes to the one-hot branch.
+      With `max_categories=20` the fitted encoder keeps 19 exact strings and
+      sends everything else to `_infrequent`. The NUMBER is then gone. Measured
+      on the committed demo model: P(churn) is *identical* for TotalCharges
+      0.00, 100, 500, 1000, 1397.47, 2000 and 3000 -- a 0.00 point spread. The
+      feature is in the schema, in the request model and in the OpenAPI spec,
+      and it cannot move the answer.
+    * **A unique identifier.** `customerID` is one value per row. This one IS
+      handled -- `_identifier_columns` drops it before the preprocessor is
+      built -- and it is still reported here, because the rule is exact
+      equality (`nunique == len`) and a column that is 99.9% distinct falls
+      through it.
+
+    The first shape is the one that was live. `_identifier_columns` spares a
+    near-unique column on purpose, reasoning that dropping a continuous
+    measurement is worse than keeping it -- and `TotalCharges` is named in that
+    docstring as the example. The reasoning is right and the conclusion was
+    incomplete: KEEPING it meant one-hot encoding it, and a third option was
+    never on the table. `numeric_looking_text_columns` is that third option.
+
+    What this function adds is that none of it was VISIBLE: `max_categories`
+    truncated silently, and a run log that lists row counts and metrics said
+    nothing about a feature having been flattened out of existence. A default
+    is not a measurement; this function measures.
+    """
+    numeric = X.select_dtypes(include=[np.number]).columns.tolist()
+    categorical = X.select_dtypes(exclude=[np.number]).columns.tolist()
+    rows = len(X)
+    truncated: list[dict[str, Any]] = []
+    identifiers: list[dict[str, Any]] = []
+    for col in categorical:
+        distinct = int(X[col].nunique(dropna=True))
+        if rows and distinct / rows >= IDENTIFIER_DISTINCT_SHARE:
+            identifiers.append({"column": col, "distinct": distinct, "rows": rows})
+        if distinct > MAX_ONEHOT_CATEGORIES:
+            truncated.append(
+                {
+                    "column": col,
+                    "distinct": distinct,
+                    "kept": MAX_ONEHOT_CATEGORIES - 1,
+                    "rest_collapsed_into": f"{col}_infrequent",
+                }
+            )
+    return {
+        "numeric": numeric,
+        "categorical": categorical,
+        "one_hot_truncated": truncated,
+        "near_unique_treated_as_categorical": identifiers,
+    }
+
+
+#: Share of non-blank values that must parse as numbers before a text column
+#: is treated as a number stored as text.
+NUMERIC_TEXT_PARSE_SHARE = 0.95
+
+
+def numeric_looking_text_columns(X: pd.DataFrame) -> dict[str, dict[str, Any]]:
+    """Object-dtype columns that are numbers written as text.
+
+    `TotalCharges` in the demo dataset is object dtype for one reason: it holds
+    blank strings for customers whose tenure is 0. Every other value parses as
+    a float. The recorded Data Analyst agent said exactly this and recommended
+    "coerce errors to NaN then impute (e.g. median)"; the generated
+    `pipeline.py` did it; the TRAINER did not, because it routes by dtype and
+    object dtype means categorical.
+
+    So the fitted model one-hot encoded a continuous amount. With
+    `max_categories=20` that keeps 19 exact strings and collapses the rest, and
+    at serve time an unseen amount contributes nothing at all. Measured on the
+    committed demo model: P(churn) is identical for TotalCharges 0.00, 100,
+    500, 1000, 1397.47, 2000 and 3000 -- a 0.00 point spread across the whole
+    range. The feature is in the schema, the request model and the OpenAPI
+    spec, and it cannot move the answer.
+
+    The test is deliberately conservative, and the line it draws is the one
+    that matters: convert only when one-hot encoding would LOSE information.
+    A column qualifies when at least `NUMERIC_TEXT_PARSE_SHARE` of its
+    non-blank values parse AND it has more than `MAX_ONEHOT_CATEGORIES`
+    distinct values. Below that the encoder keeps every level, so the column is
+    represented faithfully either way and there is nothing to fix -- a flag
+    written as "0"/"1" or a rating written as "1".."5" is left exactly as it
+    was. Above it the encoder keeps 19 and throws the rest away, which for a
+    measurement is not an encoding at all.
+
+    Blanks become NaN, which the numeric branch's median imputer then fills:
+    the same treatment the Data Analyst asked for and the generated
+    `pipeline.py` already performed.
+    """
+    out: dict[str, dict[str, Any]] = {}
+    for col in X.select_dtypes(exclude=[np.number]).columns:
+        series = X[col]
+        if not pd.api.types.is_object_dtype(series) and not isinstance(
+            series.dtype, pd.StringDtype
+        ):
+            continue
+        text = series.astype("string").str.strip()
+        non_blank = text[(text != "") & text.notna()]
+        if non_blank.empty:
+            continue
+        parsed = pd.to_numeric(non_blank, errors="coerce")
+        share = float(parsed.notna().mean())
+        if share < NUMERIC_TEXT_PARSE_SHARE:
+            continue
+        distinct = int(parsed.dropna().nunique())
+        if distinct <= MAX_ONEHOT_CATEGORIES:
+            # One-hot keeps every level, so nothing is lost by leaving it.
+            continue
+        out[str(col)] = {
+            "parsed_share": round(share, 4),
+            "blank_or_unparseable": int(len(series) - int(parsed.notna().sum())),
+            "distinct_values": distinct,
+        }
+    return out
+
+
+def coerce_numeric_text(X: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, dict[str, Any]]]:
+    """`X` with numbers-stored-as-text converted, and what was converted.
+
+    Returns a copy. Unparseable values become NaN on purpose -- the numeric
+    branch imputes with the median, which is what the column needed in the
+    first place. Nothing is dropped.
+    """
+    found = numeric_looking_text_columns(X)
+    if not found:
+        return X, {}
+    out = X.copy()
+    for col in found:
+        # float64, not pandas' nullable Float64: `select_dtypes` accepts both,
+        # but SimpleImputer and StandardScaler are written against numpy and a
+        # `pd.NA` in an extension array is not a `np.nan` to them.
+        out[col] = pd.to_numeric(
+            out[col].astype("string").str.strip(), errors="coerce"
+        ).astype("float64")
+    return out, found
+
+
 def _build_preprocessor(X: pd.DataFrame) -> ColumnTransformer:
     """
     Build a leakage-safe preprocessing transformer.
@@ -64,6 +216,10 @@ def _build_preprocessor(X: pd.DataFrame) -> ColumnTransformer:
 
     Fit happens inside each model's Pipeline on the training fold ONLY, so the
     test set never influences imputation statistics, scaling, or encoding.
+
+    Routing is by dtype alone. `column_routing()` says where that is not
+    representing the column, and `run_model_trainer` puts its answer in the run
+    log -- read that before quoting a feature as used.
     """
     numeric_cols = X.select_dtypes(include=[np.number]).columns.tolist()
     categorical_cols = X.select_dtypes(exclude=[np.number]).columns.tolist()
@@ -74,7 +230,12 @@ def _build_preprocessor(X: pd.DataFrame) -> ColumnTransformer:
     categorical_pipe = Pipeline(
         [
             ("impute", SimpleImputer(strategy="most_frequent")),
-            ("onehot", OneHotEncoder(handle_unknown="ignore", max_categories=20)),
+            (
+                "onehot",
+                OneHotEncoder(
+                    handle_unknown="ignore", max_categories=MAX_ONEHOT_CATEGORIES
+                ),
+            ),
         ]
     )
     return ColumnTransformer(
@@ -497,7 +658,41 @@ def run_model_trainer(state: AgentState) -> dict:
 
         # Preprocessing (imputation/scaling/encoding) is fit INSIDE each model's
         # Pipeline on the training fold only — never on the test set. No leakage.
+        # A number stored as text is a number. Without this it reached the
+        # one-hot branch and its value could not affect a prediction at all.
+        # See `numeric_looking_text_columns` for the measurement.
+        X, converted = coerce_numeric_text(X)
+        for col, info in sorted(converted.items()):
+            logs.append(
+                f"[{timestamp}] MODEL TRAINER — '{col}' held numbers as text "
+                f"({info['parsed_share']:.1%} of non-blank values parse, "
+                f"{info['distinct_values']} distinct). Converted to numeric; "
+                f"{info['blank_or_unparseable']} blank or unparseable value(s) "
+                f"become NaN and are median-imputed. Left as text it would have "
+                f"been one-hot encoded and its value could not reach the model."
+            )
+
         preprocessor = _build_preprocessor(X)
+
+        # What dtype-based routing is about to do, said out loud. See
+        # `column_routing`: this was silent, and a continuous amount stored as
+        # text was being flattened into 19 arbitrary string levels with nothing
+        # anywhere reporting it.
+        routing = column_routing(X)
+        for item in routing["one_hot_truncated"]:
+            logs.append(
+                f"[{timestamp}] MODEL TRAINER — WARNING: '{item['column']}' has "
+                f"{item['distinct']} distinct values and is being ONE-HOT encoded; "
+                f"only {item['kept']} are kept and the rest collapse into "
+                f"{item['rest_collapsed_into']}. If this is a number stored as "
+                f"text, its value cannot reach the model."
+            )
+        for item in routing["near_unique_treated_as_categorical"]:
+            logs.append(
+                f"[{timestamp}] MODEL TRAINER — WARNING: '{item['column']}' has "
+                f"{item['distinct']} distinct values across {item['rows']} rows, so "
+                f"it is an identifier, not a category. It is still being encoded."
+            )
 
         # Train/test holdout split — DataFrames preserved so the ColumnTransformer
         # can address columns by name.
@@ -578,6 +773,7 @@ def run_model_trainer(state: AgentState) -> dict:
 
         return {
             "model_results": model_results,
+            "column_routing": routing,
             "feature_schema": feature_schema,
             "shap_sample": shap_sample,
             "current_step": "evaluator",

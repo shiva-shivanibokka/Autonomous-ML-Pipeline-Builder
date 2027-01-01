@@ -8,6 +8,7 @@ quietly stops being true when someone adds a convenience tool.
 
 from __future__ import annotations
 
+import ast
 import json
 import subprocess
 import sys
@@ -186,20 +187,50 @@ def test_every_tool_is_read_only():
 
 
 def test_no_tool_starts_a_paid_run():
-    """The deliberate exclusion, pinned.
+    """The deliberate exclusion, pinned -- by what the server CAN reach.
 
     Starting a run trains models and calls paid APIs. MCP gives this server no
     way to ask a human first, so starting stays on the HTTP API where a person
     is pressing the button.
+
+    An earlier version of this test searched tool NAMES for the substrings
+    "start", "train", "deploy" and "launch". A tool named `execute_pipeline`
+    contains none of them and would have passed. It tested the naming
+    convention, not the property -- and the property is that this module has no
+    way to begin a run at all.
+
+    So: the server imports only the run store and the token ledger. Neither can
+    start anything. If an import of `agents` or of the graph appears here, the
+    capability exists whatever the tool is called, and that is the moment to
+    look.
     """
-    suspicious = [
+    source = (REPO / "mcp_server" / "server.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module)
+        elif isinstance(node, ast.Import):
+            imported.update(a.name for a in node.names)
+    reachable = sorted(
+        m
+        for m in imported
+        if m.split(".")[0] in {"agents", "graph"} or m.endswith("graph")
+    )
+    assert not reachable, (
+        f"mcp_server.server imports {reachable}. A tool call cannot ask a human "
+        "for permission to spend money; keep starting on the HTTP API."
+    )
+
+    # And every tool says so in the one field a client reads.
+    not_declared = sorted(
         name
-        for name in srv.TOOLS
-        if any(w in name for w in ("start", "run_pipeline", "train", "deploy", "launch"))
-    ]
-    assert not suspicious, (
-        f"{suspicious} look like they start work. A tool call cannot ask a "
-        "human for permission to spend money; keep starting on the HTTP API."
+        for name, spec in srv.TOOLS.items()
+        if spec["annotations"].get("readOnlyHint") is not True
+    )
+    assert not not_declared, (
+        f"{not_declared} do not declare readOnlyHint. A client that trusts the "
+        "annotation would be trusting nothing."
     )
 
 

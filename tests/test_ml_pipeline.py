@@ -336,3 +336,151 @@ def test_codes_and_empty_columns_are_not_mistaken_for_dates():
     # And nothing was silently dropped from the columns that do get encoded.
     for col in ("zip", "productCode", "notes", "city"):
         assert col in profile["categorical_cols"], f"{col} would be encoded nowhere"
+
+
+# ── what dtype-based routing actually does ──────────────────────────────────
+
+
+def test_a_number_stored_as_text_is_reported_not_silently_one_hot_encoded():
+    """`_build_preprocessor` routes by dtype alone, and said nothing about it.
+
+    The demo dataset contains both shapes this breaks on: `TotalCharges` is a
+    continuous amount held as object dtype (it contains blank strings) and
+    `customerID` is one value per row. Both go to
+    `OneHotEncoder(max_categories=20)`, which keeps 19 values and collapses the
+    rest into `_infrequent` -- so the NUMBER is gone. Measured on the committed
+    demo model, P(churn) is identical for TotalCharges 0.00 through 3000.
+
+    The routing is unchanged here, because changing it changes every model this
+    project has published. What is asserted is that it is no longer silent.
+    """
+    import pandas as pd
+
+    from agents.model_trainer import MAX_ONEHOT_CATEGORIES, column_routing
+
+    df = pd.DataFrame(
+        {
+            "customerID": [f"id{i}" for i in range(50)],
+            "TotalCharges": [str(100.0 + i) for i in range(49)] + [" "],
+            "Contract": ["Month-to-month", "Two year"] * 25,
+            "tenure": list(range(50)),
+        }
+    )
+    routing = column_routing(df)
+
+    assert routing["numeric"] == ["tenure"]
+    assert set(routing["categorical"]) == {"customerID", "TotalCharges", "Contract"}
+
+    truncated = {item["column"] for item in routing["one_hot_truncated"]}
+    assert truncated == {"customerID", "TotalCharges"}, (
+        "a 50-value column under max_categories=20 has to be reported as "
+        f"truncated; got {truncated}"
+    )
+    for item in routing["one_hot_truncated"]:
+        assert item["kept"] == MAX_ONEHOT_CATEGORIES - 1
+        assert item["rest_collapsed_into"] == f"{item['column']}_infrequent"
+
+    identifiers = {i["column"] for i in routing["near_unique_treated_as_categorical"]}
+    assert "customerID" in identifiers, (
+        "one distinct value per row is an identifier, not a category; the Data "
+        "Analyst agent recommended dropping it and nothing acted on that"
+    )
+    assert "Contract" not in identifiers
+
+
+def test_the_routing_report_reaches_the_run_log():
+    """A report nobody reads is the defect it was written to fix.
+
+    `run_model_trainer` has to append the warnings to `logs`, which is what the
+    UI streams and what `web/public/demo/run.json` recorded. Checked against
+    the source because running the trainer needs a dataset and a provider.
+    """
+    import inspect
+
+    from agents import model_trainer
+
+    source = inspect.getsource(model_trainer.run_model_trainer)
+    assert "column_routing(" in source, "the trainer never asks for the routing"
+    assert "one_hot_truncated" in source and "near_unique" in source, (
+        "the trainer asks for the routing and does not report either finding"
+    )
+    assert source.count("logs.append") >= 2
+
+
+def test_a_number_written_as_text_is_converted_not_one_hot_encoded():
+    """The live defect the routing report exposed, now fixed.
+
+    `_identifier_columns` deliberately spares a near-unique column, reasoning
+    that dropping a continuous measurement is worse than keeping it -- and its
+    docstring names `TotalCharges` as the example. The reasoning was right and
+    the conclusion was incomplete: keeping it meant ONE-HOT ENCODING it, and
+    with `max_categories=20` that keeps 19 exact strings and discards the rest.
+    Measured on the committed demo model, P(churn) is identical for
+    TotalCharges 0.00 through 3000 -- the feature could not move the answer.
+
+    The line drawn is information loss, not dtype: convert only when one-hot
+    would keep fewer levels than the column has.
+    """
+    import numpy as np
+    import pandas as pd
+
+    from agents.model_trainer import MAX_ONEHOT_CATEGORIES, coerce_numeric_text
+
+    df = pd.DataFrame(
+        {
+            # The real shape: floats as text, blank where tenure is 0.
+            "TotalCharges": [str(100.0 + i) for i in range(49)] + [" "],
+            # A flag written as digits. One-hot keeps both levels, so nothing
+            # is lost and it must be left alone.
+            "SeniorCitizen_text": ["0", "1"] * 25,
+            # A rating. Five levels, all kept by the encoder.
+            "rating": [str(i % 5 + 1) for i in range(50)],
+            "Contract": ["Month-to-month", "Two year"] * 25,
+            "tenure": list(range(50)),
+        }
+    )
+    out, converted = coerce_numeric_text(df)
+
+    assert list(converted) == ["TotalCharges"], (
+        f"converted {list(converted)}; a column one-hot can represent "
+        "faithfully must not be touched"
+    )
+    assert converted["TotalCharges"]["distinct_values"] > MAX_ONEHOT_CATEGORIES
+    assert converted["TotalCharges"]["blank_or_unparseable"] == 1
+
+    # float64, not pandas' nullable Float64: SimpleImputer and StandardScaler
+    # are written against numpy and pd.NA is not np.nan to them.
+    assert out["TotalCharges"].dtype == np.dtype("float64")
+    assert out["TotalCharges"].isna().sum() == 1
+    assert out["SeniorCitizen_text"].dtype == object
+    assert out["rating"].dtype == object
+
+    # And the whole point: it now reaches the numeric branch.
+    numeric = list(out.select_dtypes(include=[np.number]).columns)
+    assert "TotalCharges" in numeric and "tenure" in numeric
+    assert "Contract" not in numeric
+
+    # The input is not mutated; callers downstream still see the raw frame.
+    assert df["TotalCharges"].dtype == object
+
+
+def test_the_trainer_converts_before_it_builds_the_preprocessor():
+    """Order is the whole fix.
+
+    Converting after `_build_preprocessor(X)` has chosen its column lists would
+    change nothing at all: the ColumnTransformer names the categorical columns
+    by then. Checked on source because running the trainer needs a provider.
+    """
+    import inspect
+
+    from agents import model_trainer
+
+    source = inspect.getsource(model_trainer.run_model_trainer)
+    convert_at = source.find("coerce_numeric_text(X)")
+    build_at = source.find("_build_preprocessor(X)")
+    assert convert_at != -1, "the trainer never converts numbers stored as text"
+    assert build_at != -1
+    assert convert_at < build_at, (
+        "the conversion runs after the preprocessor picks its columns, so it "
+        "changes nothing"
+    )

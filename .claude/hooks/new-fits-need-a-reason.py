@@ -54,9 +54,27 @@ FITTING_FUNCTIONS = frozenset(
 WATCHED = ("agents", "core", "pipeline", "api", "sandbox")
 
 
+def multi_site_blessed(
+    current: dict[str, list[int]], allowed: dict[str, str]
+) -> dict[str, list[int]]:
+    """Blessed keys that now hold more than one call site.
+
+    A reason in `known-fits.json` was written about ONE fit. A second fit in
+    the same scope and with the same method name lands on the same key and is
+    silently covered by a sentence that was never about it.
+
+    Lives here, beside the scanner, because `mcp_server/server.py` reports the
+    same thing to an agent and was re-deriving the rule from the same data --
+    and got it wrong by omission: it had `lines` in its payload, did not
+    compare their length, and so returned a clean bill on exactly what this
+    hook blocks. One predicate, imported, not two copies that agree by luck.
+    """
+    return {k: sorted(v) for k, v in current.items() if k in allowed and len(v) > 1}
+
+
 def fits_in(
     path: pathlib.Path, root: pathlib.Path, unreadable: list[str]
-) -> dict[str, int]:
+) -> dict[str, list[int]]:
     """Every fitting call in one file, as key -> line number."""
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -161,10 +179,7 @@ def main() -> int:
 
     new = {k: v for k, v in current.items() if k not in allowed}
 
-    # A blessed key holding more than one call site. The reason in the baseline
-    # was written about ONE fit; a second one in the same scope has never been
-    # reasoned about, and before the change above it could not even be seen.
-    extra = {k: v for k, v in current.items() if k in allowed and len(v) > 1}
+    extra = multi_site_blessed(current, allowed)
     if extra:
         lines = "\n".join(
             f"  {k} has {len(v)} call sites (lines {', '.join(map(str, v))})"

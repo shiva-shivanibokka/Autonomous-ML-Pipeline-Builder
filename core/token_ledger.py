@@ -244,8 +244,17 @@ class Ledger:
             "cache_read_tokens": (
                 sum(s.cache_read_tokens for s in measured) if all_cache else None
             ),
+            #: Measured at `:208`, reported per node at `:123`, and absent from
+            #: this dict until a review looked for it. Cache WRITES are the
+            #: expensive half on Anthropic -- dropping them from the run total
+            #: while keeping reads makes the cache look free. A measurement
+            #: taken and then discarded is worse than one never taken, because
+            #: the per-node rows say it exists.
+            "cache_write_tokens": (
+                sum(s.cache_write_tokens for s in measured) if all_cache else None
+            ),
             #: True when SOME but not all nodes reported cache detail, so the
-            #: None above means "cannot be summed", not "no cache".
+            #: Nones above mean "cannot be summed", not "no cache".
             "cache_detail_partial": bool(some_cache and not all_cache),
         }
 
